@@ -3,8 +3,10 @@ import { ref, onMounted, computed, watch, onUnmounted, nextTick, onActivated, on
 import { useI18n } from 'vue-i18n'
 
 import { createClient } from "webdav/web";
-import { Refresh, Delete as DeleteIcon, ChatDotRound, Edit, Upload, Download, Switch, QuestionFilled, Brush, Share, Plus, ArrowRight, Folder } from '@element-plus/icons-vue'
+import { Refresh, Delete as DeleteIcon, ChatDotRound, InfoFilled, Edit, Upload, Download, Switch, QuestionFilled, Brush, Share, Plus, ArrowRight, Folder } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+
+import { formatConversationReference, normalizeConversationId } from '../../../shared/conversationReference.js';
 
 const { t } = useI18n();
 const currentConfig = inject('config');
@@ -777,6 +779,14 @@ const activeProjectsData = computed(() =>
     activeView.value === 'local' ? localProjects.value : cloudProjects.value
 );
 
+const canCopyConversationId = (file) => activeView.value === 'local' && file?.format === 'sqlite' && !!normalizeConversationId(file.conversationId);
+const copyConversationId = async (file) => {
+    if (!canCopyConversationId(file)) return;
+    const reference = formatConversationReference(normalizeTitleValue(file), file.conversationId);
+    try { await window.api.copyText(reference); ElMessage.success('会话ID已复制'); }
+    catch { ElMessage.error('复制会话ID失败'); }
+};
+
 const getConversationReference = (file) => {
     if (file?.format === 'sqlite' && typeof file?.conversationId === 'string' && file.conversationId.trim()) {
         return file.conversationId.trim();
@@ -1277,6 +1287,7 @@ const normalizeProjectsResult = (result) => {
         ? result.conversations : {};
     return {
         version: Number(result?.version) || 2,
+        ...(typeof result?._localRevision === 'string' ? { _localRevision: result._localRevision } : {}),
         conversations,
         projects: projects
             .filter((p) => p && typeof p === 'object')
@@ -1330,7 +1341,7 @@ async function fetchLocalProjects() {
         initializeLocalProjectsCollapsed(localProjects.value);
     } catch (error) {
         console.warn('[chats] 读取本地项目失败:', error);
-        localProjects.value = { version: 1, projects: [] };
+        ElMessage.warning('读取项目目录失败，已保留当前列表');
     }
 }
 
@@ -1344,7 +1355,8 @@ async function fetchCloudProjects() {
 
 async function persistLocalProjects() {
     if (!localChatPath.value) return;
-    await window.api.writeLocalProjects(localChatPath.value, localProjects.value);
+    const saved = await window.api.writeLocalProjects(localChatPath.value, localProjects.value);
+    localProjects.value = normalizeProjectsResult(saved.data);
 }
 
 async function persistCloudProjects() {
@@ -1526,6 +1538,7 @@ async function confirmDeleteProjectWithChats() {
                 await deleteCloudChatFileWithMetadata(file.basename);
             }
         }
+        if (activeView.value === 'local') await fetchLocalProjects();
         const projects = (activeProjectsData.value.projects || []).filter((p) => p.id !== id);
         setActiveProjectsData({ version: activeProjectsData.value.version || 1, projects });
         await persistActiveProjects();
@@ -1726,8 +1739,8 @@ const syncFileAssignmentAcross = async (basename, direction) => {
             const proj = findProjectOfBasename(cloudProjects.value, basename);
             const localData = normalizeProjectsResult(await window.api.readLocalProjects(localChatPath.value));
             const merged = await window.api.mergeFileAssignment(localData, { basename, projectId: proj?.id || '', projectName: proj?.name || '' });
-            await window.api.writeLocalProjects(localChatPath.value, merged);
-            localProjects.value = normalizeProjectsResult(merged);
+            const saved = await window.api.writeLocalProjects(localChatPath.value, merged);
+        localProjects.value = normalizeProjectsResult(saved.data);
         }
     } catch (error) {
         console.warn('[projects] 同步单文件项目归属失败:', error);
@@ -1782,8 +1795,8 @@ async function syncProjectToLocal(projectId) {
         }
         const localData = normalizeProjectsResult(await window.api.readLocalProjects(localChatPath.value));
         const merged = await window.api.mergeProjectAssignment(localData, { id: group.id, name: group.name, files: basenames });
-        await window.api.writeLocalProjects(localChatPath.value, merged);
-        localProjects.value = normalizeProjectsResult(merged);
+        const saved = await window.api.writeLocalProjects(localChatPath.value, merged);
+        localProjects.value = normalizeProjectsResult(saved.data);
         ElMessage.success(t('chats.projects.syncProjectSuccess'));
         await refreshData();
     } catch (error) {
@@ -1809,8 +1822,8 @@ async function syncProjectsBulk(basenames, direction) {
                 const proj = findProjectOfBasename(cloudProjects.value, bn);
                 localData = await window.api.mergeFileAssignment(localData, { basename: bn, projectId: proj?.id || '', projectName: proj?.name || '' });
             }
-            await window.api.writeLocalProjects(localChatPath.value, localData);
-            localProjects.value = normalizeProjectsResult(localData);
+            const saved = await window.api.writeLocalProjects(localChatPath.value, localData);
+            localProjects.value = normalizeProjectsResult(saved.data);
         }
         await refreshData();
     } catch (error) {
@@ -2716,6 +2729,11 @@ const toggleSelectAll = () => {
                                         <el-button link type="primary" :icon="ChatDotRound"
                                             class="action-icon-btn chat-highlight" @click.stop="startChat(row.file)" />
                                     </el-tooltip>
+                                    <el-tooltip v-if="canCopyConversationId(row.file)" content="复制会话ID" placement="top" :show-after="500">
+                                        <el-button link type="info" :icon="InfoFilled" class="action-icon-btn"
+                                            aria-label="复制会话ID" @click.stop="copyConversationId(row.file)" />
+                                    </el-tooltip>
+
                                     <!-- 2. 分享/导出按钮（仅本地） -->
                                     <el-tooltip v-if="activeView === 'local'" :content="t('chats.actions.share')" placement="top" :show-after="500">
                                         <el-button link type="success" :icon="Share" class="action-icon-btn"

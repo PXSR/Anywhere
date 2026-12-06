@@ -1,3 +1,4 @@
+const { applyMcpTaskSchedule, getDailyTimes, getMonthlySchedules } = require('./taskSchedule.js');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -8,9 +9,10 @@ const { exec, spawn } = require('child_process');
 const { handleFilePath, parseFileObject } = require('./file.js');
 
 const { createChatCompletion } = require('./chat.js');
-const { formatSubAgentError, requestSubAgentCompletion } = require('./subAgentRequest.js');
+const { prepareSubAgentImageMessage, formatSubAgentError, requestSubAgentCompletion } = require('./subAgentRequest.js');
 const { setCurrentTaskDeviceEnabled } = require('./task_devices.js');
 const { fetchWebResource } = require('./webFetch.js');
+const { MEMORY_TOOLS, createMemoryHandlers, memorySummaryDescription } = require('./memory.js');
 
 const isWin = process.platform === 'win32';
 const currentOS = process.platform === 'win32' ? 'Windows' : (process.platform === 'darwin' ? 'macOS' : 'Linux');
@@ -140,6 +142,7 @@ function sleepForDuration(durationMs, signal = null) {
 const MAX_VIEW_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_VIEW_IMAGE_PIXELS = 24 * 1024 * 1024;
 const MAX_VIEW_PDF_BYTES = 50 * 1024 * 1024;
+const VIEW_IMAGE_FORMAT_HINT = 'Supported formats: PNG, JPEG, WebP, GIF.';
 
 function inspectViewableImage(buffer) {
     if (!Buffer.isBuffer(buffer) || buffer.length < 10) return null;
@@ -180,6 +183,126 @@ function inspectViewableImage(buffer) {
         }
     }
     return null;
+}
+
+function isHttpImageUrl(value = '') {
+    return /^https?:\/\//i.test(value);
+}
+
+function hasUrlScheme(value = '') {
+    // Two or more characters before ':' so a Windows drive path like C:\dir is not a scheme.
+    return /^[a-z][a-z0-9+.-]+:/i.test(value);
+}
+
+function describeRemoteImageName(rawUrl = '') {
+    try {
+        const rawName = new URL(rawUrl).pathname.split('/').filter(Boolean).pop() || '';
+        let decoded = rawName;
+        try {
+            decoded = decodeURIComponent(rawName);
+        } catch {
+            decoded = rawName;
+        }
+        // Strip control characters without a control-character regex (avoids no-control-regex).
+        const cleaned = [...decoded]
+            .filter((char) => char.codePointAt(0) > 31 && char.codePointAt(0) !== 127)
+            .join('')
+            .trim()
+            .slice(0, 120);
+        return cleaned || 'image';
+    } catch {
+        return 'image';
+    }
+}
+
+function imageTooLargeError(maxBytes) {
+    return new Error(`Image is too large for visual inspection (>${Math.round(maxBytes / 1024 / 1024)}MB).`);
+}
+
+/**
+ * Read an image over http(s) without touching disk. The declared Content-Length is only a
+ * pre-check; streamed bytes are counted so a missing or false header cannot bypass the cap.
+ * Caller cancellation is forwarded and the body reader is released on every path.
+ */
+async function readRemoteImageBytes(url, { signal = null, fetchImpl = null, maxBytes = MAX_VIEW_IMAGE_BYTES, timeoutMs = 30000 } = {}) {
+    const aborted = () => Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
+    if (signal?.aborted) throw aborted();
+    if (typeof fetchImpl !== 'function') throw new Error('network fetch is unavailable.');
+    const controller = new AbortController();
+    let body = null;
+    let reader = null;
+    let iterator = null;
+    let bodyStopped = false;
+    let failure = null;
+    const stopBody = () => {
+        if (!body || bodyStopped) return;
+        bodyStopped = true;
+        try {
+            if (reader) Promise.resolve(reader.cancel()).catch(() => {});
+            else if (typeof body?.cancel === 'function') Promise.resolve(body.cancel()).catch(() => {});
+            else if (typeof body?.destroy === 'function') body.destroy();
+            else if (iterator?.return) Promise.resolve(iterator.return()).catch(() => {});
+        } catch { /* the original failure remains authoritative */ }
+    };
+    let rejectCancellation;
+    const cancellation = new Promise((_, reject) => { rejectCancellation = reject; });
+    cancellation.catch(() => {});
+    const onAbort = () => { failure = aborted(); controller.abort(); stopBody(); rejectCancellation(failure); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const wait = async operation => {
+        let timer;
+        try {
+            return await Promise.race([operation, cancellation, new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                    failure = new Error('Image request timed out while waiting for network data.');
+                    controller.abort();
+                    stopBody();
+                    reject(failure);
+                }, timeoutMs);
+            })]);
+        } finally { clearTimeout(timer); }
+    };
+    const chunks = [];
+    let total = 0;
+    try {
+        if (signal?.aborted) onAbort();
+        const response = await wait(Promise.resolve(fetchImpl(url, { signal: controller.signal, redirect: 'follow' })).then(value => {
+            body = value?.body;
+            if (controller.signal.aborted) stopBody();
+            return value;
+        }));
+        if (signal?.aborted) throw aborted();
+        if (!response || response.ok !== true) {
+            const status = Number(response?.status) || 0;
+            throw new Error(status ? `HTTP ${status}` : 'request failed.');
+        }
+        const declared = String(response.headers?.get?.('content-length') || '').trim();
+        if (/^\d+$/.test(declared) && BigInt(declared) > BigInt(maxBytes)) throw imageTooLargeError(maxBytes);
+        if (typeof body?.getReader === 'function') reader = body.getReader();
+        else if (typeof body?.[Symbol.asyncIterator] === 'function') iterator = body[Symbol.asyncIterator]();
+        // Do not fall back to arrayBuffer(): its unbounded allocation defeats the input cap.
+        else throw new Error('Image response does not provide a readable stream.');
+        for (;;) {
+            if (signal?.aborted) throw aborted();
+            const { done, value } = await wait(reader ? reader.read() : iterator.next());
+            if (failure) throw failure;
+            if (signal?.aborted) throw aborted();
+            if (done) break;
+            if (!Buffer.isBuffer(value) && !(value instanceof Uint8Array)) throw new Error('Invalid image response chunk.');
+            if (value.byteLength > maxBytes - total) throw imageTooLargeError(maxBytes);
+            total += value.byteLength;
+            chunks.push(Buffer.from(value));
+        }
+        return Buffer.concat(chunks, total);
+    } catch (error) {
+        controller.abort();
+        stopBody();
+        if (signal?.aborted) throw aborted();
+        throw error;
+    } finally {
+        signal?.removeEventListener('abort', onAbort);
+        try { reader?.releaseLock(); } catch { /* ignore release failure */ }
+    }
 }
 
 function estimatePdfPageCount(buffer) {
@@ -966,14 +1089,15 @@ const BUILTIN_TOOLS = {
         },
         {
             name: "view_image",
-            description: "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk. Do not use read_file for images.",
+            description: "View 1–10 local images or HTTP(S) image URLs in one message. Use file_paths for one or more images (PNG, JPEG, WebP, GIF). Legacy file_path is also accepted; do not pass both. Do not use read_file for images.",
             inputSchema: {
                 type: "object",
                 properties: {
-                    file_path: { type: "string", description: "Absolute path to a local PNG, JPEG, WebP, or GIF image file." },
-                    detail: { type: "string", enum: ["high", "original"], description: "Optional image detail hint. Defaults to high." }
+                    file_paths: { type: "array", minItems: 1, maxItems: 10, items: { type: "string", minLength: 1 }, description: "Image paths or URLs in display order." },
+                    file_path: { type: "string", description: "Legacy single image path or URL." },
+                    detail: { type: "string", enum: ["high", "original"], description: "Optional detail hint for all images. Defaults to high." }
                 },
-                required: ["file_path"]
+                oneOf: [{ required: ["file_paths"] }, { required: ["file_path"] }]
             }
         },
         {
@@ -1230,17 +1354,18 @@ IMPORTANT:
         },
         {
             name: "summon_agent",
-            description: "Summon a specific ai agent (from list_agents) in a NEW window with a BLANK history, and send an initial task. Returns a 'window_id' immediately.\n\nThe target agent will start generating a response in the background. You can do other things or immediately call 'read_agent_chats' to wait for its result. \n\n Use 'summon_agent' ONLY when you explicitly need a brand-new, isolated conversation. \n\n If the agent invocation is temporary, please ensure that the summoned agent window is closed once it is no longer needed after the temporary conversation is completed.",
+            description: "Open an existing saved LOCAL conversation by conversation_id, or summon a NEW blank agent with agent_name + text. Choose exactly one mode.\n\nExisting conversation: pass ONLY conversation_id explicitly disclosed by the user (or already known from the current conversation). Do not guess IDs or enumerate other saved conversations. Reuses its open window, or loads it without sending any message, changing settings, or clearing history/drafts. Returns window_id after initialization; then use read_agent_chats / continue_agent_chats. No text, agent_name, file_paths, enable_tools or model_route in this mode. A missing target is an error, never a new blank conversation.\n\nNew agent: requires agent_name and text; sends the initial task in a new blank window. Close only temporary NEW agent windows when finished; do not automatically close a user's existing conversation.",
             inputSchema: {
                 type: "object",
                 properties: {
-                    agent_name: { type: "string", description: "The exact name of the agent to summon." },
-                    text: { type: "string", description: "The first message or task description to send to this agent." },
+                    agent_name: { type: "string", description: "New blank conversation only: exact agent name; mutually exclusive with conversation_id." },
+                    conversation_id: { type: "string", description: "Existing saved local conversation ID explicitly provided by the user. Pass this field alone; no initial message is sent. Returns its window_id." },
+                    text: { type: "string", description: "Required for a NEW agent only. Omit entirely when opening by conversation_id." },
                     file_paths: { type: "array", items: { type: "string" }, description: "Optional. Local absolute file paths to attach. Use this field ONLY when you already know the real absolute local paths (for example, paths explicitly provided by the user or returned by a tool). Never invent, guess, or infer paths from images/files visible in the current chat. If the user uploaded an image but no actual local path is available, DO NOT generate a path and DO NOT include this field." },
                     enable_tools: { type: "boolean", description: "Optional. If true, the summoned agent will be granted access to all built-in MCP tools (like file system, shell, web search, etc.), thereby expanding its local control capabilities." },
                     model_route: { type: "string", enum: ["superior", "general", "fast"], description: "Optional. Only applies when agent_name is '__DEFAULT__'. Choose which default assistant route to use for this summoned agent window." }
                 },
-                required: ["agent_name", "text"]
+                required: []
             }
         },
         {
@@ -1250,7 +1375,7 @@ IMPORTANT:
         },
         {
             name: "read_agent_chats",
-            description: "Read chat history. \nSMART BLOCKING: If you request the LATEST message (e.g. index=-1) and the agent is currently generating (Busy), this tool will BLOCK and WAIT until the generation is finished, then return the complete response. You don't need to poll repeatedly.\n\nINDEX RULES:\n- 0: System Prompt（if exists）.\n- 1: First user message.\n- -1: Latest message.\n\nUSAGE:\n1. Call WITHOUT 'message_index' to get the chat outline.\n2. Call WITH 'message_index=-1' to get the latest reply (will auto-wait if busy). AI Agent may return multiple messages (e.g. `message_index` may be `-2`, `-3`, etc.). which can include tool calls or other intermediate process information, so make sure to retrieve the specific message you actually need.",
+            description: "Read chat history from an open window, including an existing conversation opened by summon_agent(conversation_id). Use the returned window_id, not the conversation_id. \nSMART BLOCKING: If you request the LATEST message (e.g. index=-1) and the agent is currently generating (Busy), this tool will BLOCK and WAIT until the generation is finished, then return the complete response. You don't need to poll repeatedly.\n\nINDEX RULES:\n- 0: System Prompt（if exists）.\n- 1: First user message.\n- -1: Latest message.\n\nUSAGE:\n1. Call WITHOUT 'message_index' to get the chat outline.\n2. Call WITH 'message_index=-1' to get the latest reply (will auto-wait if busy). AI Agent may return multiple messages (e.g. `message_index` may be `-2`, `-3`, etc.). which can include tool calls or other intermediate process information, so make sure to retrieve the specific message you actually need.",
             inputSchema: {
                 type: "object",
                 properties: {
@@ -1264,7 +1389,7 @@ IMPORTANT:
         },
         {
             name: "continue_agent_chats",
-            description: "Send follow-up messages to an ALREADY OPEN agent window. Returns immediately. If the target is busy, the message is queued until its current response completes; otherwise it starts responding to this message in background. You can do other things or immediately call 'read_agent_chats' with index=-1 to wait for its result.",
+            description: "Send follow-up messages to an ALREADY OPEN agent window, including a saved conversation opened by summon_agent(conversation_id). Use its returned window_id. Returns immediately. Agent messages are accepted into the target buffer even when Mobile/Remote controls it. They join the next safe model request (after complete tool results), or start a turn when idle; they never take control or run a concurrent turn. Successful admission is not model completion, so do not resend. You can do other things or immediately call 'read_agent_chats' with index=-1 to wait for its result.",
             inputSchema: {
                 type: "object",
                 properties: {
@@ -1277,7 +1402,7 @@ IMPORTANT:
         },
         {
             name: "close_agent_window",
-            description: "Close an active agent window using its 'window_id' (retrieved via 'list_agent_chats'). The system will automatically generate a name and save the chat history before closing. **HIGH PRIVILEGE OPERATION**: Please use this function with caution, ensuring that the window's task is complete before closing the Agent window. Additionally, if an Agent is invoked for temporary tasks, please ensure it is closed promptly upon completion to avoid opening excessive redundant windows.",
+            description: "Close an active agent window using its 'window_id' (retrieved via 'list_agent_chats'). The system will automatically generate a name and save the chat history before closing. **HIGH PRIVILEGE OPERATION**: Please use this function with caution, ensuring that the window's task is complete before closing the Agent window. Do not automatically close a user's pre-existing saved conversation merely because you opened it by conversation_id. Additionally, if an Agent is invoked for temporary tasks, please ensure it is closed promptly upon completion to avoid opening excessive redundant windows.",
             inputSchema: {
                 type: "object",
                 properties: {
@@ -1311,12 +1436,15 @@ IMPORTANT:
                 properties: {
                     name: { type: "string", description: "Task name: concise, clear, and unique." },
                     instruction: { type: "string", description: "The specific, self-contained prompt sent to the AI when the schedule triggers. Since it executes autonomously without human interaction, the instruction MUST be highly detailed and actionable. Explicitly state the exact goal, what tools to invoke (e.g., 'Use builtin_web_search to find...', 'Use write_file to save...'), and the desired output format. Example: 'Search the web for today's AI news, summarize the top 3 items in a markdown list, and save the result as a local file to...'" },
+                    conversation_id: { type: "string", description: "Optional existing local conversation ID. Mutually exclusive with agent_name; requires local conversation storage." },
                     agent_name: { type: "string", description: "Optional. Name of the Quick Prompt to use. Defaults to '__DEFAULT__'." },
                     schedule_type: {
                         type: "string", enum: ["interval", "daily", "weekly", "monthly", "single"],
-                        description: "Type of schedule. 'interval'(every X mins), 'daily'(fixed time), 'weekly'(fixed days in week), 'monthly'(fixed dates in month)."
+                        description: "Type of schedule. 'interval'(every X mins), 'daily'(one or more times), 'weekly'(fixed days in week), 'monthly'(fixed dates in month)."
                     },
-                    time_param: { type: "string", description: "For 'interval': number of minutes. For others: HH:mm format." },
+                    daily_times: { type: "array", items: { type: "string" }, description: "Daily schedule: multiple HH:mm times, e.g. ['09:00','14:00','18:00']. Replaces dailyTime. Omit time_param when supplied." },
+                    monthly_schedules: { type: "array", items: { type: "object", properties: { day: {type: "integer", minimum: 1, maximum: 31}, time: {type: "string"} }, required: ["day", "time"], additionalProperties: false }, description: "Monthly schedule: explicit day/time pairs, e.g. [{day:1,time:'09:00'},{day:2,time:'13:00'}]. No cross product. Omit monthly_days/time_param. Nonexistent dates are skipped; Desktop local timezone." },
+                    time_param: { type: "string", description: "For interval: minutes; weekly/single: HH:mm. Legacy daily/monthly: HH:mm. Omit when daily_times/monthly_schedules is supplied." },
                     interval_time_ranges: {
                         type: "array",
                         items: { type: "string" },
@@ -1348,7 +1476,7 @@ IMPORTANT:
                         description: "Optional. Array of Skill names to enable for this task. Defaults to empty. You should only assign skills that are relevant to the task."
                     }
                 },
-                required: ["name", "instruction", "schedule_type", "time_param"]
+                required: ["name", "instruction", "schedule_type"]
             }
         },
         {
@@ -1360,8 +1488,11 @@ IMPORTANT:
                     task_name_or_id: { type: "string" },
                     new_name: { type: "string" },
                     instruction: { type: "string", description: "New prompt content. Provide a highly detailed, self-contained instruction for autonomous execution (explicitly stating tools to use, goals, and output formats)." },
+                    conversation_id: { type: "string", description: "Optional existing local conversation ID. Mutually exclusive with agent_name; requires local conversation storage." },
                     agent_name: { type: "string" },
                     schedule_type: { type: "string", enum: ["interval", "daily", "weekly", "monthly", "single"] },
+                    daily_times: { type: "array", items: { type: "string" }, description: "Daily schedule: multiple HH:mm times, e.g. ['09:00','14:00','18:00']. Replaces dailyTime. Omit time_param when supplied." },
+                    monthly_schedules: { type: "array", items: { type: "object", properties: { day: {type: "integer", minimum: 1, maximum: 31}, time: {type: "string"} }, required: ["day", "time"], additionalProperties: false }, description: "Monthly schedule: explicit day/time pairs, e.g. [{day:1,time:'09:00'},{day:2,time:'13:00'}]. No cross product. Omit monthly_days/time_param. Nonexistent dates are skipped; Desktop local timezone." },
                     time_param: { type: "string" },
                     single_date: { type: "string", description: "Format: YYYY-MM-DD" },
                     interval_time_ranges: { type: "array", items: { type: "string" } },
@@ -1412,134 +1543,7 @@ IMPORTANT:
             }
         }
     ],
-    "builtin_memory": [
-        {
-            name: "create_memory",
-            description: "Create a new structured memory. It initializes with a default 'Main' section. CRITICAL: Upon successful creation, you MUST inform the user of the generated 'name'. You are highly encouraged to use 'update_section' or 'add_to_list' later to create custom categorized sections (e.g., 'Preferences', 'Code Snippets', 'Todos') to keep data organized, rather than dumping everything into 'Main'.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    name: { type: "string", description: "Unique identifier/name for this memory." },
-                    content: { type: "string", description: "Optional initial content. Focus on capturing user preferences or requirements." }
-                },
-                required: ["name"]
-            }
-        },
-        {
-            name: "list_memories",
-            description: "Please list all available memories and read the necessary relevant memory content before starting the formal chat.",
-            inputSchema: { type: "object", properties: {} }
-        },
-        {
-            name: "get_memory_summary",
-            description: "Get a high-level summary of a memory.",
-            inputSchema: {
-                type: "object",
-                properties: { memory_id: { type: "string", description: "The ID of the memory to summarize." } },
-                required: ["memory_id"]
-            }
-        },
-        {
-            name: "get_full_memory",
-            description: "Retrieve the complete content of a memory with all Markdown formatting preserved. Please naturally integrate memories to better maintain memory continuity across sessions.",
-            inputSchema: {
-                type: "object",
-                properties: { memory_id: { type: "string", description: "The ID(not the name of memory, use list_memories to get memory_id) of the memory to retrieve." } },
-                required: ["memory_id"]
-            }
-        },
-        {
-            name: "get_section",
-            description: "Retrieve a specific section from a memory. Please naturally integrate memories to better maintain memory continuity across sessions.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    memory_id: { type: "string", description: "The ID of the memory to read from." },
-                    section: { type: "string", description: "The section name to retrieve." }
-                },
-                required: ["memory_id", "section"]
-            }
-        },
-        {
-            name: "search_within_memory",
-            description: "Search for information within a memory. Please naturally integrate memories to better maintain memory continuity across sessions.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    memory_id: { type: "string", description: "The ID of the memory to search." },
-                    query: { type: "string", description: "The search query (words or phrases)." }
-                },
-                required: ["memory_id", "query"]
-            }
-        },
-        {
-            name: "update_section",
-            description: "Update a section of a memory. If the 'section' name does not exist, it will be CREATED AUTOMATICALLY. Use this to organize data into meaningful categories (e.g., 'User Preferences', 'Project Links'). Content supports full Markdown formatting.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    memory_id: { type: "string", description: "The ID of the memory to update." },
-                    section: { type: "string", description: "The section name to update." },
-                    content: { type: "string", description: "The new content for the section. Supports full Markdown." },
-                    mode: { type: "string", enum: ["append", "replace"], description: "Whether to append to or replace the section content (default: append).", default: "append" }
-                },
-                required: ["memory_id", "section", "content"]
-            }
-        },
-        {
-            name: "add_to_list",
-            description: "Add an item to a list section in a memory. If the 'section' does not exist, a NEW list section will be CREATED AUTOMATICALLY.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    memory_id: { type: "string", description: "The ID of the memory to update." },
-                    section: { type: "string", description: "The section name to add the item to." },
-                    item: { type: "object", description: "The item data (object) to add." }
-                },
-                required: ["memory_id", "section", "item"]
-            }
-        },
-        {
-            name: "update_list_item",
-            description: "Update an existing item in a list section. It uses fuzzy matching to find the item.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    memory_id: { type: "string", description: "The ID of the memory to update." },
-                    section: { type: "string", description: "The section containing the item to update." },
-                    item_identifier: { type: "string", description: "Identifier for the item to update (e.g., name, keyword)." },
-                    updates: { type: "object", description: "Fields to update with their new values." }
-                },
-                required: ["memory_id", "section", "item_identifier", "updates"]
-            }
-        },
-        {
-            name: "move_list_item",
-            description: "Move an item from one section to another.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    memory_id: { type: "string", description: "The ID of the memory to update." },
-                    from_section: { type: "string", description: "The source section containing the item." },
-                    to_section: { type: "string", description: "The destination section for the item." },
-                    item_identifier: { type: "string", description: "Identifier for the item to move." },
-                    reason: { type: "string", description: "Optional reason for the move (stored as metadata)." }
-                },
-                required: ["memory_id", "from_section", "to_section", "item_identifier"]
-            }
-        },
-        {
-            name: "delete_memory",
-            description: "Delete an existing memory completely. This action is irreversible.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    memory_id: { type: "string", description: "The ID of the memory to delete." }
-                },
-                required: ["memory_id"]
-            }
-        }
-    ],
+    "builtin_memory": MEMORY_TOOLS,
     "builtin_betterwork": [
         {
             name: "ask_user_choice",
@@ -1920,15 +1924,19 @@ async function runSubAgent(args, globalContext, signal) {
         return `[Sub-Agent Error] Missing provider configuration for route '${normalizedModelRoute}'. Provider: ${providerInfo.providerId || 'N/A'}, model: ${model || 'N/A'}`;
     }
 
-    // --- 1. 工具直接映射 (Direct Mapping) ---
-    let availableTools = [];
-    if (allowedToolNames && Array.isArray(allowedToolNames) && allowedToolNames.length > 0) {
-        const allowedSet = new Set(allowedToolNames);
-        availableTools = (allToolDefinitions || []).filter(t =>
-            // 映射逻辑：只要名字匹配，就授予权限
-            allowedSet.has(t.function.name) && t.function.name !== 'sub_agent'
-        );
-    }
+    // Resolve grants against the originating runtime, not names/schemas alone.
+    const { invokeMcpTool, resolveSubAgentTool } = require('./mcp.js');
+    const toolContext = { senderId: globalContext.senderId };
+    const requestedTools = new Set(Array.isArray(allowedToolNames) ? allowedToolNames : []);
+    const toolBindings = new Map();
+    let availableTools = (Array.isArray(allToolDefinitions) ? allToolDefinitions : []).filter(tool => {
+        const name = tool?.function?.name;
+        if (!requestedTools.has(name) || !name || toolBindings.has(name)) return false;
+        const binding = resolveSubAgentTool(name, toolContext);
+        if (!binding) return false;
+        toolBindings.set(name, binding);
+        return true;
+    });
 
     // --- 2. 步骤控制 ---
     let MAX_STEPS = 20;
@@ -1941,6 +1949,7 @@ async function runSubAgent(args, globalContext, signal) {
 Your Role: Autonomous task executor.
 Strategy: Plan, execute tools, observe results, and iterate until the task is done.
 Output: When finished, output the final answer directly as text. Do NOT ask the user for clarification unless all tools fail.
+Use only the tools explicitly provided to you. Super-Agent orchestration and conversation-management tools are not available in this worker.
 ${mcpSystemPrompt ? '\n' + mcpSystemPrompt : ''}`;
 
     const userInstruction = `## Current Assignment
@@ -1969,10 +1978,8 @@ ${userContext || 'No additional context provided.'}
 
     log(`[Sub-Agent] Started. Route: ${normalizedModelRoute}. Model: ${requestModelName || 'N/A'}. Provider: ${providerInfo.providerName || 'N/A'}. Max steps: ${MAX_STEPS}. Tools: ${availableTools.map(t => t.function.name).join(', ') || 'None'}`);
 
-    const { invokeMcpTool } = require('./mcp.js');
-
     while (step < MAX_STEPS) {
-        if (signal && signal.aborted) throw new Error("Sub-Agent execution aborted by user.");
+        if (signal?.aborted) throw Object.assign(new Error('Sub-Agent execution aborted by user.'), { name: 'AbortError' });
         step++;
 
         log(`\n--- Step ${step}/${MAX_STEPS} ---`);
@@ -1980,6 +1987,13 @@ ${userContext || 'No additional context provided.'}
         try {
             // 3.1 LLM 思考 (使用 chat.js)
             const currentApiType = apiType || 'chat_completions';
+            if (availableTools.some(tool => tool.function.name === 'get_memory_summary')) {
+                const memoryTools = getBuiltinTools('builtin_memory');
+                const description = memoryTools.find(tool => tool.name === 'get_memory_summary').description;
+                availableTools = availableTools.map(tool => tool.function.name === 'get_memory_summary'
+                    ? { ...tool, function: { ...tool.function, description } } : tool);
+            }
+            if (signal?.aborted) throw new Error('Sub-Agent execution aborted by user.');
 
             const response = await requestSubAgentCompletion(createChatCompletion, {
                 baseUrl: baseUrl,
@@ -1999,7 +2013,7 @@ ${userContext || 'No additional context provided.'}
             let toolCalls = [];
             let message = {};
 
-            if (currentApiType === 'responses' && response.output) {
+            if ((currentApiType === 'responses' || currentApiType === 'codex') && response.output) {
                 // Responses API 处理逻辑
                 const textItems = response.output.filter(item => item.type === 'message');
                 textItems.forEach(item => {
@@ -2045,22 +2059,32 @@ ${userContext || 'No additional context provided.'}
                 return messageContent || "[Sub-Agent finished without content]";
             }
 
-            // 3.3 执行工具
+            // Append images only after all tool results, preserving tool-call adjacency.
+            const imageMessages = [];
             for (const toolCall of toolCalls) {
-                if (signal && signal.aborted) throw new Error("Sub-Agent execution aborted.");
+                if (signal?.aborted) throw Object.assign(new Error('Sub-Agent execution aborted.'), { name: 'AbortError' });
 
                 const toolName = toolCall.function.name;
                 let toolArgsObj = {};
                 let toolResult = "";
 
                 try {
+                    const binding = toolBindings.get(toolName);
+                    if (!binding) throw new Error('Tool is not granted to this Sub-Agent.');
                     toolArgsObj = JSON.parse(toolCall.function.arguments);
                     log(`[Action] Calling ${toolName}...`);
 
-                    const result = await invokeMcpTool(toolName, toolArgsObj, signal, null);
+                    const result = await invokeMcpTool(toolName, toolArgsObj, signal, toolContext, binding);
 
-                    if (result?.__anywhereToolResult === 'image') toolResult = result?.display?.text || 'Local image loaded for visual inspection.';
-                    else if (typeof result === 'string') toolResult = result;
+                    if (signal?.aborted) throw Object.assign(new Error('Sub-Agent execution aborted.'), { name: 'AbortError' });
+                    if (result?.__anywhereToolResult === 'image') {
+                        const image = binding.isBuiltin && binding.sourceServerId === 'builtin_filesystem' && binding.rawName === 'view_image'
+                            ? await prepareSubAgentImageMessage(result, toolCall.id, globalContext.optimizeSubAgentImage, signal, log) : null;
+                        if (image) {
+                            imageMessages.push(image);
+                            toolResult = `${result.display?.text || 'Image loaded for visual inspection.'}\n${image.content.length - 1} image(s) attached to the next model request.`;
+                        } else toolResult = 'Error: No valid image data was available to the Sub-Agent.';
+                    } else if (typeof result === 'string') toolResult = result;
                     else if (Array.isArray(result)) toolResult = result.map(i => i.text || JSON.stringify(i)).join('\n');
                     else toolResult = JSON.stringify(result);
 
@@ -2079,6 +2103,8 @@ ${userContext || 'No additional context provided.'}
                     content: toolResult
                 });
             }
+            if (signal?.aborted) throw Object.assign(new Error('Sub-Agent execution aborted.'), { name: 'AbortError' });
+            messages.push(...imageMessages);
         } catch (e) {
             if (e.name === 'AbortError') throw e;
             const reason = formatSubAgentError(e, apiKey);
@@ -2096,7 +2122,7 @@ ${userContext || 'No additional context provided.'}
             report += `### Last State\n`;
             if (lastMessage.role === 'tool') {
                 report += `Tool '${lastMessage.name}' output: ${lastMessage.content.slice(0, 500)}...\n`;
-            } else if (lastMessage.content) {
+            } else if (typeof lastMessage.content === 'string' && lastMessage.content) {
                 report += `Assistant thought: ${lastMessage.content}\n`;
             }
         }
@@ -2127,7 +2153,7 @@ ${userContext || 'No additional context provided.'}
         }, log);
 
         let summaryContent = "";
-        if (currentApiType === 'responses' && summaryResponse.output) {
+        if ((currentApiType === 'responses' || currentApiType === 'codex') && summaryResponse.output) {
             const textItems = summaryResponse.output.filter(item => item.type === 'message');
             textItems.forEach(item => {
                 if (item.content) {
@@ -2486,36 +2512,94 @@ ${contextBlock}
     },
 
     // 3. View Image
-    view_image: async ({ file_path, detail } = {}, context, signal) => {
-        try {
-            if (!file_path || typeof file_path !== 'string') return 'Error: file_path is required.';
-            if (detail !== undefined && !['high', 'original'].includes(detail)) {
-                return "Error: view_image.detail only supports 'high' or 'original'.";
-            }
-            const safePath = resolvePath(file_path);
-            if (!isPathSafe(safePath)) return `[Security Block] Access to sensitive system file '${path.basename(safePath)}' is restricted.`;
-            const stats = await fs.promises.stat(safePath);
-            if (!stats.isFile()) return `Error: Image path is not a file: ${safePath}`;
-            if (stats.size > MAX_VIEW_IMAGE_BYTES) return `Error: Image is too large for visual inspection (>${MAX_VIEW_IMAGE_BYTES / 1024 / 1024}MB).`;
-            if (signal?.aborted) throw Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
-            const bytes = await fs.promises.readFile(safePath, signal ? { signal } : undefined);
-            const image = inspectViewableImage(bytes);
-            if (!image || !image.width || !image.height) return 'Error: Unsupported or invalid image data. Supported formats: PNG, JPEG, WebP, GIF.';
-            if (image.width * image.height > MAX_VIEW_IMAGE_PIXELS) return `Error: Image dimensions exceed the ${MAX_VIEW_IMAGE_PIXELS / 1000000}MP visual inspection limit.`;
-            const displayText = `Local image loaded for visual inspection: ${path.basename(safePath)} (${image.format}, ${image.width}×${image.height}, ${(stats.size / 1024 / 1024).toFixed(2)} MB).`;
-            return {
-                __anywhereToolResult: 'image',
-                // Do not use dataUrl/base64 field names here: desktop IPC treats them as File-like
-                // values. The window rebuilds the data URL in the durable view_image chat message.
-                image: { encodedBytes: bytes.toString('base64'), mimeType: image.mimeType, detail: detail || 'high' },
-                display: { text: displayText, fileName: path.basename(safePath), format: image.format, width: image.width, height: image.height, bytes: stats.size }
-            };
-        } catch (error) {
-            if (error?.name === 'AbortError') throw error;
-            return `Error viewing image: ${error.message}`;
+    view_image: async ({ file_path, file_paths, detail } = {}, context, signal) => {
+        if (detail !== undefined && !['high', 'original'].includes(detail)) {
+            return "Error: view_image.detail only supports 'high' or 'original'.";
         }
-    },
+        const batch = file_paths !== undefined;
+        if (batch && file_path !== undefined) return 'Error: pass file_paths or file_path, not both.';
+        if (!batch && (typeof file_path !== 'string' || !file_path.trim())) return 'Error: file_path is required.';
+        const paths = batch ? file_paths : [file_path];
+        if (!Array.isArray(paths) || paths.length < 1 || paths.length > 10 ||
+            paths.some(value => typeof value !== 'string' || !value.trim())) {
+            return 'Error: view_image requires 1–10 non-empty image paths or URLs.';
+        }
+        const readOne = async (requestedPath, maxBytes) => {
+            try {
+                if (signal?.aborted) throw Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
+                // Reject unsupported schemes instead of letting them become a relative filesystem path.
+                if (!isHttpImageUrl(requestedPath) && hasUrlScheme(requestedPath)) {
+                    return 'Error: view_image accepts a local absolute path or an http(s) URL only.';
+                }
+                if (isHttpImageUrl(requestedPath)) {
+                    const fetchImpl = typeof fetch === 'function' ? fetch : null;
+                    const bytes = await readRemoteImageBytes(requestedPath, { signal, fetchImpl, maxBytes });
+                    const image = inspectViewableImage(bytes);
+                    if (!image || !image.width || !image.height) return `Error: Unsupported or invalid image data. ${VIEW_IMAGE_FORMAT_HINT}`;
+                    if (image.width * image.height > MAX_VIEW_IMAGE_PIXELS) return `Error: Image dimensions exceed the ${MAX_VIEW_IMAGE_PIXELS / 1000000}MP visual inspection limit.`;
+                    const fileName = describeRemoteImageName(requestedPath);
+                    const displayText = `Remote image loaded for visual inspection: ${fileName} (${image.format}, ${image.width}×${image.height}, ${(bytes.length / 1024 / 1024).toFixed(2)} MB).`;
+                    return {
+                        __anywhereToolResult: 'image',
+                        image: { encodedBytes: bytes.toString('base64'), mimeType: image.mimeType, detail: detail || 'high' },
+                        display: { text: displayText, fileName, format: image.format, width: image.width, height: image.height, bytes: bytes.length }
+                    };
+                }
+                const safePath = resolvePath(requestedPath);
+                if (!isPathSafe(safePath)) return `[Security Block] Access to sensitive system file '${path.basename(safePath)}' is restricted.`;
+                const stats = await fs.promises.stat(safePath);
+                if (!stats.isFile()) return `Error: Image path is not a file: ${safePath}`;
+                if (stats.size > maxBytes) throw imageTooLargeError(maxBytes);
+                if (signal?.aborted) throw Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
+                const bytes = await fs.promises.readFile(safePath, signal ? { signal } : undefined);
+                if (bytes.length > maxBytes) throw imageTooLargeError(maxBytes);
+                const image = inspectViewableImage(bytes);
+                if (!image || !image.width || !image.height) return `Error: Unsupported or invalid image data. ${VIEW_IMAGE_FORMAT_HINT}`;
+                if (image.width * image.height > MAX_VIEW_IMAGE_PIXELS) return `Error: Image dimensions exceed the ${MAX_VIEW_IMAGE_PIXELS / 1000000}MP visual inspection limit.`;
+                const displayText = `Local image loaded for visual inspection: ${path.basename(safePath)} (${image.format}, ${image.width}×${image.height}, ${(stats.size / 1024 / 1024).toFixed(2)} MB).`;
+                return {
+                    __anywhereToolResult: 'image',
+                    // Do not use dataUrl/base64 field names here: desktop IPC treats them as File-like
+                    // values. The window rebuilds the data URL in the durable view_image chat message.
+                    image: { encodedBytes: bytes.toString('base64'), mimeType: image.mimeType, detail: detail || 'high' },
+                    display: { text: displayText, fileName: path.basename(safePath), format: image.format, width: image.width, height: image.height, bytes: bytes.length }
+                };
+            } catch (error) {
+                if (signal?.aborted || error?.name === 'AbortError') {
+                    throw Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
+                }
+                return `Error viewing image: ${error.message}`;
+            }
+        };
+        if (!batch) return readOne(file_path.trim(), MAX_VIEW_IMAGE_BYTES);
 
+        const images = [];
+        const failures = [];
+        // Keep the complete IPC envelope bounded while retaining the legacy 20 MiB per image.
+        let remaining = MAX_VIEW_IMAGE_BYTES * 2;
+        for (const [index, source] of paths.entries()) {
+            if (signal?.aborted) throw Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
+            const requestedPath = source.trim();
+            const result = remaining > 0
+                ? await readOne(requestedPath, Math.min(MAX_VIEW_IMAGE_BYTES, remaining))
+                : 'Error: the 40 MiB batch limit was reached.';
+            if (signal?.aborted) throw Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
+            if (typeof result === 'string') {
+                const remote = isHttpImageUrl(requestedPath);
+                const label = remote ? describeRemoteImageName(requestedPath) : hasUrlScheme(requestedPath) ? 'unsupported URL' : path.basename(requestedPath);
+                const name = label.replace(/[\r\n]/g, ' ').slice(0, 240);
+                // Do not copy signed HTTP(S) query strings into tool results.
+                const reason = remote && result.startsWith('Error viewing image:') ? 'Remote image could not be read.' : result;
+                failures.push(`[${index + 1}] ${name}: ${reason}`);
+            } else {
+                remaining -= result.display.bytes;
+                images.push({ ...result, index: index + 1 });
+            }
+        }
+        const text = [`Loaded ${images.length}/${paths.length} images for visual inspection.`, ...failures].join('\n');
+        if (!images.length) return `Error: ${text}`;
+        return { __anywhereToolResult: 'image', images, failures, total: paths.length, display: { text } };
+    },
 
     view_pdf: async ({ file_path } = {}, context, signal) => {
         try {
@@ -3109,7 +3193,7 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
                 if (errorStr) result += `\n[Stderr]:\n${errorStr}`;
 
                 if (!result.trim()) result = "Command executed successfully.";
-                resolve(`[CWD: ${bashCwd}]\n${result}`);
+                resolve(result);
             });
 
             child.on('error', (err) => {
@@ -3482,6 +3566,14 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
     summon_agent: async (args, context, signal) => {
         if (isChildWindow()) return await callParentShell('summon_agent', args, signal);
 
+        let target;
+        try { target = require('./conversationReferences.js').normalizeSummonTarget(args); } catch (error) { return `Error: ${error.message}`; }
+        if (target.conversationId) {
+            try {
+                const windowId = await window.api.openSavedConversationWindow({conversationId: target.conversationId});
+                return `Existing conversation opened. Window ID: ${windowId}. No message was sent. Use read_agent_chats or continue_agent_chats with this window_id.`;
+            } catch (error) { return `Error opening conversation: ${error.message}`; }
+        }
         const { agent_name, text, file_paths, enable_tools, model_route } = args;
         const { getConfig, openWindow, resolveDefaultAssistantModel } = require('./data.js');
         const configData = await getConfig();
@@ -3714,7 +3806,7 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
             details += `- ID: ${targetId}\n`;
             details += `- Name: ${task.name}\n`;
             details += `- Enabled: ${task.enabled}\n`;
-            details += `- Agent: ${task.promptKey}\n`;
+            details += task.conversationId ? `- Conversation: ${task.conversationId}\n` : `- Agent: ${task.promptKey}\n`;
             details += `- Schedule Type: ${task.triggerType}\n`;
 
             if (task.triggerType === 'interval') {
@@ -3727,12 +3819,11 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
                     details += `- Active Ranges: All Day (24h)\n`;
                 }
             } else if (task.triggerType === 'daily') {
-                details += `- Daily Time: ${task.dailyTime}\n`;
+                details += `- Daily Times: ${getDailyTimes(task).join(", ")}\n`;
             } else if (task.triggerType === 'weekly') {
                 details += `- Weekly Time: ${task.weeklyTime} on days [${task.weeklyDays.join(',')}]\n`;
             } else if (task.triggerType === 'monthly') {
-                const mDays = Array.isArray(task.monthlyDays) ? task.monthlyDays : [];
-                details += `- Monthly Time: ${task.monthlyTime} on dates [${mDays.join(',')}]\n`;
+                details += `- Monthly Schedule: ${getMonthlySchedules(task).map(item => `${item.day} at ${item.time}`).join(', ')}\n`;
             } else if (task.triggerType === 'single') {
                 details += `- Single Run: ${task.singleDate} at ${task.singleTime}\n`;
             }
@@ -3751,7 +3842,7 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
         return "Current Tasks (Summary):\n" + taskList.join('\n') + "\n\n(Tip: Use 'task_name_or_id' argument to see full details of a specific task)";
     },
 
-    create_task: async ({ name, instruction, agent_name = '__DEFAULT__', schedule_type, time_param, enabled = true, single_date, interval_time_ranges, weekly_days, monthly_days, extra_mcp, extra_skills, model_route }) => {
+    create_task: async ({ name, instruction, agent_name, conversation_id, schedule_type, time_param, daily_times, monthly_schedules, enabled = true, single_date, interval_time_ranges, weekly_days, monthly_days, extra_mcp, extra_skills, model_route }) => {
         const unlock = await acquireLock('config_tasks');
         try {
             const { getConfig, updateConfigWithoutFeatures } = require('./data.js');
@@ -3761,6 +3852,13 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
 
             if (Object.values(tasks).some(t => t.name === name)) return `Error: A task with name "${name}" already exists.`;
 
+            if (conversation_id && agent_name) return 'Error: conversation_id and agent_name are mutually exclusive.';
+            if (conversation_id) {
+                const dirPath = configData.config.webdav?.localChatPath;
+                if (!dirPath) return 'Error: local conversation storage is required.';
+                const projects = await require('./projects.js').readLocalProjects(dirPath);
+                if (!projects.conversations?.[conversation_id]) return 'Error: conversation not found.';
+            }
             let targetPromptKey = '__DEFAULT__';
             if (agent_name && agent_name !== '__DEFAULT__') {
                 const exactMatch = Object.keys(prompts).find(k => k === agent_name);
@@ -3776,7 +3874,8 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
             const newTask = {
                 name: name,
                 description: instruction || "",
-                promptKey: targetPromptKey,
+                promptKey: conversation_id ? '' : targetPromptKey,
+                conversationId: conversation_id || '',
                 modelRoute: ['superior', 'general', 'fast'].includes(model_route) ? model_route : 'general',
                 triggerType: schedule_type,
                 enabled: enabled,
@@ -3784,7 +3883,7 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
                 dailyTime: '12:00', weeklyDays: [1, 2, 3, 4, 5], weeklyTime: '12:00', monthlyDays: [1], monthlyTime: '12:00',
                 extraMcp: [], extraSkills: [], autoSave: true, autoClose: false, history: [],
                 lastRunTime: enabled ? Date.now() : 0,
-                singleDate: single_date || new Date().toISOString().split('T')[0],
+                singleDate: single_date || new Date().toLocaleDateString('sv-SE'),
                 singleTime: '12:00',
             };
             setCurrentTaskDeviceEnabled(newTask, enabled === true);
@@ -3805,41 +3904,9 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
                 newTask.extraSkills = extra_skills;
             }
 
-            if (schedule_type === 'daily' || schedule_type === 'weekly' || schedule_type === 'monthly' || schedule_type === 'single') {
-                if (/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/.test(time_param)) {
-                    if (schedule_type === 'daily') newTask.dailyTime = time_param;
-                    if (schedule_type === 'weekly') newTask.weeklyTime = time_param;
-                    if (schedule_type === 'monthly') newTask.monthlyTime = time_param;
-                    if (schedule_type === 'single') newTask.singleTime = time_param;
-                } else return "Error: Invalid time format. Use HH:mm.";
-
-                if (schedule_type === 'weekly') {
-                    if (Array.isArray(weekly_days)) newTask.weeklyDays = weekly_days;
-                    else return "Error: weekly_days array is required for weekly schedule.";
-                }
-                if (schedule_type === 'monthly') {
-                    if (Array.isArray(monthly_days)) newTask.monthlyDays = monthly_days;
-                    else return "Error: monthly_days array is required for monthly schedule.";
-                }
-                if (schedule_type === 'single') {
-                    if (single_date) {
-                        if (/^\d{4}-\d{2}-\d{2}$/.test(single_date)) {
-                            newTask.singleDate = single_date;
-                        } else {
-                            return "Error: single_date must be YYYY-MM-DD.";
-                        }
-                    } else {
-                        const nowD = new Date();
-                        newTask.singleDate = `${nowD.getFullYear()}-${String(nowD.getMonth() + 1).padStart(2, '0')}-${String(nowD.getDate()).padStart(2, '0')}`;
-                    }
-                }
-            } else if (schedule_type === 'interval') {
-                const minutes = parseInt(time_param);
-                if (!isNaN(minutes) && minutes > 0) newTask.intervalMinutes = minutes;
-                else return "Error: Invalid interval minutes.";
-            } else {
-                return "Error: Unknown schedule_type.";
-            }
+            try {
+                Object.assign(newTask, applyMcpTaskSchedule(newTask, {schedule_type, time_param, daily_times, monthly_schedules, weekly_days, monthly_days, single_date}, true));
+            } catch (error) { return `Error: ${error.message}`; }
 
             tasks[taskId] = newTask;
             configData.config.tasks = tasks;
@@ -3851,7 +3918,7 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
         }
     },
 
-    edit_task: async ({ task_name_or_id, new_name, instruction, agent_name, schedule_type, time_param, single_date, interval_time_ranges, weekly_days, monthly_days, extra_mcp, extra_skills, model_route }) => {
+    edit_task: async ({ task_name_or_id, new_name, instruction, agent_name, conversation_id, schedule_type, time_param, daily_times, monthly_schedules, single_date, interval_time_ranges, weekly_days, monthly_days, extra_mcp, extra_skills, model_route }) => {
         const unlock = await acquireLock('config_tasks');
         try {
             const { getConfig, updateConfigWithoutFeatures } = require('./data.js');
@@ -3881,6 +3948,15 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
             }
 
 
+            if (conversation_id && agent_name) return 'Error: conversation_id and agent_name are mutually exclusive.';
+            if (conversation_id) {
+                const dirPath = configData.config.webdav?.localChatPath;
+                if (!dirPath) return 'Error: local conversation storage is required.';
+                const projects = await require('./projects.js').readLocalProjects(dirPath);
+                if (!projects.conversations?.[conversation_id]) return 'Error: conversation not found.';
+            }
+            if (conversation_id !== undefined) {task.conversationId = conversation_id || ''; task.promptKey = conversation_id ? '' : '__DEFAULT__';}
+            if (agent_name) task.conversationId = '';
             if (agent_name) {
                 if (agent_name === '__DEFAULT__') {
                     task.promptKey = '__DEFAULT__';
@@ -3906,48 +3982,12 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
                 else return "Error: extra_skills must be an array of strings.";
             }
 
-            let timeChanged = false;
-            if (schedule_type) { task.triggerType = schedule_type; timeChanged = true; }
-            const currentType = schedule_type || task.triggerType;
-
+            const timeChanged = [schedule_type, time_param, daily_times, monthly_schedules, weekly_days, monthly_days, single_date, interval_time_ranges].some(value => value !== undefined);
+            try {
+                Object.assign(task, applyMcpTaskSchedule(task, {schedule_type, time_param, daily_times, monthly_schedules, weekly_days, monthly_days, single_date}));
+            } catch (error) { return `Error: ${error.message}`; }
             if (interval_time_ranges !== undefined) {
-                if (Array.isArray(interval_time_ranges)) {
-                    task.intervalTimeRanges = interval_time_ranges.map(r => r.split('-')).filter(r => r.length === 2);
-                } else {
-                    task.intervalTimeRanges = [];
-                }
-            }
-
-            if (time_param) {
-                if (currentType === 'daily' || currentType === 'weekly' || currentType === 'monthly' || currentType === 'single') {
-                    if (/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/.test(time_param)) {
-                        if (currentType === 'daily') task.dailyTime = time_param;
-                        if (currentType === 'weekly') task.weeklyTime = time_param;
-                        if (currentType === 'monthly') task.monthlyTime = time_param;
-                        if (currentType === 'single') task.singleTime = time_param;
-                        timeChanged = true;
-                    }
-                    else return "Error: Invalid time format. Use HH:mm.";
-                } else if (currentType === 'interval') {
-                    const minutes = parseInt(time_param);
-                    if (!isNaN(minutes) && minutes > 0) { task.intervalMinutes = minutes; timeChanged = true; }
-                    else return "Error: Invalid interval minutes.";
-                }
-            }
-
-            if (weekly_days !== undefined) {
-                if (Array.isArray(weekly_days)) { task.weeklyDays = weekly_days; timeChanged = true; }
-                else return "Error: weekly_days must be an array.";
-            }
-
-            if (monthly_days !== undefined) {
-                if (Array.isArray(monthly_days)) { task.monthlyDays = monthly_days; timeChanged = true; }
-                else return "Error: monthly_days must be an array.";
-            }
-
-            if (single_date !== undefined) {
-                if (/^\d{4}-\d{2}-\d{2}$/.test(single_date)) { task.singleDate = single_date; timeChanged = true; }
-                else return "Error: single_date must be YYYY-MM-DD.";
+                task.intervalTimeRanges = Array.isArray(interval_time_ranges) ? interval_time_ranges.map(range => range.split('-')).filter(range => range.length === 2) : [];
             }
 
             if (timeChanged && task.enabled) {
@@ -4049,209 +4089,13 @@ if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputR
         }
     },
 
-    // Memory MCP Handlers
-    create_memory: async ({ name, content }) => {
-        const id = Date.now().toString(36);
-        const fullId = `anywhere_mem_${id}`;
-        try {
-            await utools.db.promises.put({
-                _id: fullId,
-                name: name,
-                sections: { "Main": content || "" },
-                updated_at: Date.now()
-            });
-            return `Memory created successfully.\nID: ${id}\nName: ${name}\nPlease use this ID for future operations.`;
-        } catch (e) {
-            return `Failed to create memory: ${e.message}`;
-        }
-    },
-
-    list_memories: async () => {
-        try {
-            const docs = await utools.db.promises.allDocs('anywhere_mem_');
-            if (!docs || docs.length === 0) return "No memory found.";
-            return docs.map(d => `- ID: ${d._id.replace('anywhere_mem_', '')} | Name: ${d.name} | Updated: ${new Date(d.updated_at || Date.now()).toLocaleString()}`).join('\n');
-        } catch (e) {
-            return `Failed to list memories: ${e.message}`;
-        }
-    },
-
-    get_memory_summary: async ({ memory_id }) => {
-        const doc = await utools.db.promises.get(`anywhere_mem_${memory_id}`);
-        if (!doc) return `Error: Memory ID '${memory_id}' not found.`;
-        const sections = Object.keys(doc.sections || {});
-        let summary = `Memory Name: ${doc.name}\nID: ${memory_id}\nLast Updated: ${new Date(doc.updated_at || Date.now()).toLocaleString()}\n\nSections:\n`;
-        for (const sec of sections) {
-            const data = doc.sections[sec];
-            if (Array.isArray(data)) {
-                summary += `- ${sec} (List: ${data.length} items)\n`;
-            } else {
-                summary += `- ${sec} (Text: ${String(data).length} chars)\n`;
-            }
-        }
-        return summary;
-    },
-
-    get_full_memory: async ({ memory_id }) => {
-        const doc = await utools.db.promises.get(`anywhere_mem_${memory_id}`);
-        if (!doc) return `Error: Memory ID '${memory_id}' not found.`;
-        let full = `# ${doc.name}\nID: ${memory_id}\n\n`;
-        for (const [sec, data] of Object.entries(doc.sections || {})) {
-            full += `## Section: ${sec}\n`;
-            if (Array.isArray(data)) {
-                full += JSON.stringify(data, null, 2) + "\n\n";
-            } else {
-                full += data + "\n\n";
-            }
-        }
-        return full;
-    },
-
-    get_section: async ({ memory_id, section }) => {
-        const doc = await utools.db.promises.get(`anywhere_mem_${memory_id}`);
-        if (!doc) return `Error: Memory ID '${memory_id}' not found.`;
-        if (!doc.sections || doc.sections[section] === undefined) return `Error: Section '${section}' not found in memory '${memory_id}'.`;
-        const data = doc.sections[section];
-        return Array.isArray(data) ? JSON.stringify(data, null, 2) : String(data);
-    },
-
-    search_within_memory: async ({ memory_id, query }) => {
-        const doc = await utools.db.promises.get(`anywhere_mem_${memory_id}`);
-        if (!doc) return `Error: Memory ID '${memory_id}' not found.`;
-        let results = [];
-        const q = (query || "").toLowerCase();
-        for (const [sec, data] of Object.entries(doc.sections || {})) {
-            const strData = typeof data === 'string' ? data : JSON.stringify(data);
-            if (strData.toLowerCase().includes(q)) {
-                const idx = strData.toLowerCase().indexOf(q);
-                const start = Math.max(0, idx - 50);
-                const end = Math.min(strData.length, idx + q.length + 50);
-                results.push(`[Section: ${sec}] ...${strData.substring(start, end)}...`);
-            }
-        }
-        return results.length === 0 ? `No matches found for '${query}'.` : results.join('\n\n');
-    },
-
-    update_section: async ({ memory_id, section, content, mode = "append" }) => {
-        const fullId = `anywhere_mem_${memory_id}`;
-        const unlock = await acquireLock(fullId);
-        try {
-            const doc = await utools.db.promises.get(fullId);
-            if (!doc) return `Error: Memory ID '${memory_id}' not found.`;
-            if (!doc.sections) doc.sections = {};
-
-            let current = doc.sections[section] || "";
-            if (Array.isArray(current)) return `Error: Section '${section}' is a list. Use list tools to modify it.`;
-
-            if (mode === 'append') {
-                doc.sections[section] = current ? current + "\n" + content : content;
-            } else {
-                doc.sections[section] = content;
-            }
-            doc.updated_at = Date.now();
-            await utools.db.promises.put(doc);
-            return `Section '${section}' successfully updated.`;
-        } catch(e) {
-            return `Error: ${e.message}`;
-        } finally {
-            unlock();
-        }
-    },
-
-    add_to_list: async ({ memory_id, section, item }) => {
-        const fullId = `anywhere_mem_${memory_id}`;
-        const unlock = await acquireLock(fullId);
-        try {
-            const doc = await utools.db.promises.get(fullId);
-            if (!doc) return `Error: Memory ID '${memory_id}' not found.`;
-            if (!doc.sections) doc.sections = {};
-
-            if (doc.sections[section] === undefined) doc.sections[section] = [];
-            if (!Array.isArray(doc.sections[section])) return `Error: Section '${section}' is not a list.`;
-
-            doc.sections[section].push(item);
-            doc.updated_at = Date.now();
-            await utools.db.promises.put(doc);
-            return `Item added to list section '${section}'.`;
-        } catch(e) {
-            return `Error: ${e.message}`;
-        } finally {
-            unlock();
-        }
-    },
-
-    update_list_item: async ({ memory_id, section, item_identifier, updates }) => {
-        const fullId = `anywhere_mem_${memory_id}`;
-        const unlock = await acquireLock(fullId);
-        try {
-            const doc = await utools.db.promises.get(fullId);
-            if (!doc) return `Error: Memory ID '${memory_id}' not found.`;
-            if (!doc.sections || !Array.isArray(doc.sections[section])) return `Error: Section '${section}' is not a valid list.`;
-
-            const list = doc.sections[section];
-            const idStr = String(item_identifier).toLowerCase();
-            
-            // 模糊匹配寻找该项
-            let foundIdx = list.findIndex(item => JSON.stringify(item).toLowerCase().includes(idStr));
-            if (foundIdx === -1) return `Error: Item matching '${item_identifier}' not found in section '${section}'.`;
-
-            list[foundIdx] = { ...list[foundIdx], ...updates };
-            doc.updated_at = Date.now();
-            await utools.db.promises.put(doc);
-            return `Item updated in section '${section}'.`;
-        } catch(e) {
-            return `Error: ${e.message}`;
-        } finally {
-            unlock();
-        }
-    },
-
-    move_list_item: async ({ memory_id, from_section, to_section, item_identifier, reason }) => {
-        const fullId = `anywhere_mem_${memory_id}`;
-        const unlock = await acquireLock(fullId);
-        try {
-            const doc = await utools.db.promises.get(fullId);
-            if (!doc) return `Error: Memory ID '${memory_id}' not found.`;
-            if (!doc.sections || !Array.isArray(doc.sections[from_section])) return `Error: Source section '${from_section}' is not a valid list.`;
-
-            if (doc.sections[to_section] === undefined) doc.sections[to_section] = [];
-            if (!Array.isArray(doc.sections[to_section])) return `Error: Destination section '${to_section}' is not a valid list.`;
-
-            const list = doc.sections[from_section];
-            const idStr = String(item_identifier).toLowerCase();
-            
-            let foundIdx = list.findIndex(item => JSON.stringify(item).toLowerCase().includes(idStr));
-            if (foundIdx === -1) return `Error: Item matching '${item_identifier}' not found in section '${from_section}'.`;
-
-            const itemToMove = list.splice(foundIdx, 1)[0];
-            if (reason) itemToMove._move_reason = reason; // 附加上移动原因元数据
-
-            doc.sections[to_section].push(itemToMove);
-            doc.updated_at = Date.now();
-            await utools.db.promises.put(doc);
-            return `Item moved from '${from_section}' to '${to_section}'.`;
-        } catch(e) {
-            return `Error: ${e.message}`;
-        } finally {
-            unlock();
-        }
-    },
-
-    delete_memory: async ({ memory_id }) => {
-        const fullId = `anywhere_mem_${memory_id}`;
-        const unlock = await acquireLock(fullId);
-        try {
-            const doc = await utools.db.promises.get(fullId);
-            if (!doc) return `Error: Memory ID '${memory_id}' not found.`;
-            
-            await utools.db.promises.remove(fullId);
-            return `memory '${memory_id}' and all its sections successfully deleted.`;
-        } catch(e) {
-            return `Error: ${e.message}`;
-        } finally {
-            unlock();
-        }
-    },
+    // Same notebook behavior on Desktop and uTools; only storage adapters differ.
+    ...createMemoryHandlers({
+        get: id => utools.db.promises.get(id),
+        put: doc => utools.db.promises.put(doc),
+        remove: id => utools.db.promises.remove(id),
+        acquireLock
+    }),
 };
 
 // --- Exports ---
@@ -4263,6 +4107,10 @@ function getBuiltinServers() {
 function getBuiltinTools(serverId) {
     // 必须深拷贝，避免修改原始常量导致叠加污染
     const tools = JSON.parse(JSON.stringify(BUILTIN_TOOLS[serverId] || []));
+    if (serverId === 'builtin_memory') {
+        const docs = utools.db.allDocs('anywhere_mem_') || [];
+        tools.find(tool => tool.name === 'get_memory_summary').description = memorySummaryDescription(docs);
+    }
 
     // [动态注入] Super-Agent 自动枚举所有可用 Agent，消除模型幻觉
     if (serverId === 'builtin_superagent') {
@@ -4305,7 +4153,7 @@ function getBuiltinTools(serverId) {
             // 2. 同时也注入到 summon_agent，让 AI 在决定召唤时手边就有确切的名单
             const summonTool = tools.find(t => t.name === 'summon_agent');
             if (summonTool) {
-                summonTool.description += `\n\n[VALID TARGET NAMES]: ${fullListStr}`;
+                summonTool.description += `\n\n[VALID agent_name VALUES FOR NEW WINDOWS ONLY]: ${fullListStr}`;
             }
 
         } catch (e) {

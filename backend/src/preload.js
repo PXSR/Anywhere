@@ -1,3 +1,4 @@
+const { isCalendarTaskDue } = require('./taskSchedule.js');
 const path = require('path');
 const crypto = require('crypto');
 const {
@@ -17,6 +18,7 @@ const {
   updateConfig,
   saveSetting,
   updateConfigWithoutFeatures,
+  recordTaskSchedulerRuns,
   checkConfig,
   getUser,
   copyText,
@@ -222,6 +224,8 @@ window.api = {
     utools.outPlugin();
     return result;
   },
+  listConversationReferences: (dirPath = '') => require('./conversationReferences.js').listConversationReferences(dirPath),
+  openSavedConversationWindow: (input = {}) => openSavedConversationWindow(input),
   listLocalConversations: (...args) => conversationDbHelperClient.invoke('listLocalConversations', args),
   migrateJsonConversation: (input = {}) => conversationDbHelperClient.invoke('migrateJsonConversation', [input]),
   createConversation: (input = {}) => conversationDbHelperClient.invoke('createConversation', [input]),
@@ -539,6 +543,8 @@ window.api = {
     const task = tasks[taskId];
     if (!task) return false;
     if (!reconcileTaskDeviceState(task).enabled) return false;
+    if (task.promptKey === '' && !task.conversationId) throw new Error('task_conversation_required');
+    if (task.conversationId) {await runConversationTask(taskId, task, configResult.config); return true;}
 
     const windowConfig = JSON.parse(JSON.stringify(configResult.config));
 
@@ -968,6 +974,8 @@ function isMatchingConversationRpcCapability(request = {}) {
 }
 
 async function invokeConversationHelperMethod(method, args = [], options = {}) {
+  if (method === 'listConversationReferences') return window.api.listConversationReferences(args?.[0] || '');
+  if (method === 'openConversationWindow') return window.api.openConversationWindow(args?.[0] || {});
   if (method === 'createCloudConversationWorktree') {
     return await createCloudConversationWorktree(args?.[0] || {});
   }
@@ -989,6 +997,7 @@ const handleConversationRpcRequest = createConversationRpcRequestHandler({
       });
       if (lease) {
         windowConversationLeaseRegistry.set(request.senderId, lease);
+        require('./data.js').registerConversationWindow(request.senderId, lease);
         bindWindowLeaseCleanup(request.senderId, windowMap.get(request.senderId));
       }
     } else if (method === 'releaseConversationWriteLease' && result?.ok) {
@@ -1226,10 +1235,7 @@ function getDueTaskRunSlotKey(taskId, task, now, nowDate) {
     return shouldTrigger && isTaskSchedulerWithinIntervalRanges(task, nowDate) ? slotKey : null;
   }
 
-  if (task.triggerType === 'daily' && task.dailyTime) {
-    const parsed = parseTaskSchedulerTime(task.dailyTime);
-    return parsed && currentH === parsed.hours && currentM === parsed.minutes ? slotKey : null;
-  }
+  if (task.triggerType === 'daily') return isCalendarTaskDue(task, nowDate) ? slotKey : null;
 
   if (task.triggerType === 'weekly' && task.weeklyTime && Array.isArray(task.weeklyDays)) {
     const parsed = parseTaskSchedulerTime(task.weeklyTime);
@@ -1237,12 +1243,7 @@ function getDueTaskRunSlotKey(taskId, task, now, nowDate) {
     return parsed && task.weeklyDays.includes(currentDay) && currentH === parsed.hours && currentM === parsed.minutes ? slotKey : null;
   }
 
-  if (task.triggerType === 'monthly' && task.monthlyTime) {
-    const parsed = parseTaskSchedulerTime(task.monthlyTime);
-    const currentMonthDay = nowDate.getDate();
-    const validDays = Array.isArray(task.monthlyDays) ? task.monthlyDays : [];
-    return parsed && validDays.includes(currentMonthDay) && currentH === parsed.hours && currentM === parsed.minutes ? slotKey : null;
-  }
+  if (task.triggerType === 'monthly') return isCalendarTaskDue(task, nowDate) ? slotKey : null;
 
   if (task.triggerType === 'single' && task.singleDate && task.singleTime) {
     const parsed = parseTaskSchedulerTime(task.singleTime);
@@ -1253,7 +1254,67 @@ function getDueTaskRunSlotKey(taskId, task, now, nowDate) {
   return null;
 }
 
+const conversationTaskDelivery = require('./conversationTaskDelivery.js').createConversationTaskDelivery({send: async (senderId, task) => {
+  const win = windowMap.get(senderId);
+  if (!win || win.isDestroyed()) return {ok: false};
+  win.webContents.send('conversation-task-run', task);
+  return {ok: true};
+}});
+ipcRenderer.on('conversation-task-ready', (_event, {senderId, capability} = {}) => {
+  if (!isMatchingConversationRpcCapability({senderId, capability})) return;
+  const win = windowMap.get(senderId);
+  if (win && !win.isDestroyed()) win.__conversationTaskReady = true;
+});
+ipcRenderer.on('conversation-task-receipt', (_event, {senderId, capability, ...result} = {}) => {
+  if (!isMatchingConversationRpcCapability({senderId, capability})) return;
+  conversationTaskDelivery.complete(senderId, result);
+});
+async function openSavedConversationWindow({conversationId} = {}) {
+  if (typeof conversationId !== 'string' || !/^[A-Za-z0-9._:-]{16,160}$/.test(conversationId)) throw new Error('conversation_id_invalid');
+  const {config} = await getConfig();
+  const dirPath = config?.webdav?.localChatPath;
+  if (!dirPath) throw new Error('conversation_local_storage_required');
+  let senderId = require('./data.js').findLocalConversationWindow(config, conversationId, dirPath);
+  if (!senderId) {
+    const index = await require('./projects.js').readLocalProjects(dirPath, {readOnly: true});
+    const descriptor = index.conversations?.[conversationId];
+    if (!descriptor || descriptor.conversationId !== conversationId || descriptor.storageMode === 'cloud') throw new Error('conversation_not_found');
+    const opened = await conversationDbHelperClient.invoke('openConversation', [{dirPath, reference: conversationId, activeOnly: true, pageSize: 200}]);
+    if (opened?.sessionData?.conversationStorage?.conversationId !== conversationId || opened?.descriptor?.conversationId !== conversationId) throw new Error('conversation_target_mismatch');
+    senderId = await openWindow(config, {type: 'conversation', preserveExistingVisibility: true,
+      code: opened.sessionData?.CODE || 'AI', conversation: {...opened, dirPath, storageMode: 'local'}});
+  }
+  const deadline = Date.now() + 30000;
+  while (senderId) {
+    const win = windowMap.get(senderId);
+    if (!win || win.isDestroyed()) break;
+    if (win.__conversationTaskReady === true) return senderId;
+    if (Date.now() >= deadline) break;
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  throw new Error('conversation_window_not_ready');
+}
+
+async function runConversationTask(taskId, task, config) {
+  if (task.promptKey) throw new Error('task_target_conflict');
+  const dirPath = config.webdav?.localChatPath;
+  if (!dirPath) throw new Error('task_local_storage_required');
+  const opened = await conversationDbHelperClient.invoke('openConversation', [{dirPath, reference: task.conversationId, activeOnly: true, pageSize: 200}]);
+  const senderId = await openWindow(config, {type: 'conversation', preserveExistingVisibility: true, code: opened.sessionData.CODE || 'AI', conversation: {...opened, dirPath}});
+  const readyDeadline = Date.now() + 30000;
+  while (windowMap.get(senderId)?.__conversationTaskReady !== true) {
+    const win = windowMap.get(senderId);
+    if (!win || win.isDestroyed() || Date.now() >= readyDeadline) throw new Error('task_window_not_ready');
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  const result = await conversationTaskDelivery.deliver(senderId, {conversationId: task.conversationId, taskConfig: {...task, id: taskId}, payload: task.description || ''});
+  if (!result.ok) throw new Error(result.reason);
+  return senderId;
+}
+
 async function runScheduledTask(taskId, task, configResult) {
+  if (task.promptKey === '' && !task.conversationId) throw new Error('task_conversation_required');
+  if (task.conversationId) return runConversationTask(taskId, task, configResult.config);
   const windowConfig = JSON.parse(JSON.stringify(configResult.config));
 
   if (task.promptKey === '__DEFAULT__') {
@@ -1293,6 +1354,7 @@ async function checkScheduledTasks() {
     const configResult = await getConfig();
     const tasks = configResult?.config?.tasks || {};
     let needsUpdate = false;
+    const receiptUpdates = new Map();
 
     for (const taskId in tasks) {
       const task = tasks[taskId];
@@ -1312,20 +1374,29 @@ async function checkScheduledTasks() {
         }
 
         const completedAt = Date.now();
-        task.lastRunTime = completedAt;
+        task.lastRunTime = now;
         task.lastRunSlotKey = slotKey;
         if (task.triggerType === 'single') {
           setCurrentTaskDeviceEnabled(task, false);
         }
+        receiptUpdates.set(taskId, {lastRunTime: now, lastRunSlotKey: slotKey, single: task.triggerType === 'single', singleDate: task.singleDate, singleTime: task.singleTime});
         processedTaskRunSlots.set(slotKey, completedAt);
         needsUpdate = true;
       } catch (error) {
+        if (error?.message === 'task_receipt_timeout') {
+          task.lastRunTime = now;
+          task.lastRunSlotKey = slotKey;
+          processedTaskRunSlots.set(slotKey, task.lastRunTime);
+          if (task.triggerType === 'single') setCurrentTaskDeviceEnabled(task, false);
+          receiptUpdates.set(taskId, {lastRunTime: task.lastRunTime, lastRunSlotKey: slotKey, single: task.triggerType === 'single', singleDate: task.singleDate, singleTime: task.singleTime});
+          needsUpdate = true;
+        }
         console.error(`[Task Scheduler] failed to run task ${taskId}:`, error);
       }
     }
 
     if (needsUpdate) {
-      await updateConfigWithoutFeatures(configResult);
+      await recordTaskSchedulerRuns([...receiptUpdates]);
     }
   } catch (e) {
     console.error("Task Scheduler Error:", e);

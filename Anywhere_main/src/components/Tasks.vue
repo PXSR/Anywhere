@@ -1,8 +1,11 @@
 <script setup>
-import { ref, watch, reactive, onMounted, onActivated, onDeactivated, computed, inject } from 'vue'
+import { ref, watch, reactive, onMounted, onActivated, onDeactivated, computed, inject, h } from 'vue'
 import { Plus, Delete, Document, Edit, Search, InfoFilled, Refresh, Clock, Setting as SettingIcon, List, VideoPlay } from '@element-plus/icons-vue';
 import { useI18n } from 'vue-i18n';
-import { ElMessage, ElMessageBox } from 'element-plus';
+import { ElCheckbox, ElMessage, ElMessageBox } from 'element-plus';
+
+import { getDailyTimes, getMonthlySchedules, normalizeTaskSchedulePatch, taskCalendarSummary } from '../../../shared/taskSchedule.js';
+import TaskTimePicker from './TaskTimePicker.vue';
 
 const { t, locale } = useI18n();
 const currentConfig = inject('config');
@@ -121,8 +124,58 @@ const availableMcpServers = computed(() => {
         .sort((a, b) => a.label.localeCompare(b.label));
 });
 
-// 获取所有技能
 const availableSkills = ref([]);
+const skillOptionsLoading = ref(false);
+let taskPageActive = false;
+let skillOptionsPath = '';
+let skillOptionsRequest = null;
+
+const refreshTaskSkillOptions = async () => {
+    const skillPath = currentConfig.value?.skillPath || '';
+    if (skillPath !== skillOptionsPath) {
+        skillOptionsPath = skillPath;
+        availableSkills.value = [];
+        skillOptionsRequest = null;
+        skillOptionsLoading.value = false;
+    }
+    if (!skillPath || skillOptionsRequest?.path === skillPath) return;
+
+    const request = { path: skillPath };
+    skillOptionsRequest = request;
+    skillOptionsLoading.value = true;
+    try {
+        const skills = await window.api.listSkills(skillPath);
+        if (skillOptionsRequest !== request || currentConfig.value?.skillPath !== skillPath) return;
+        availableSkills.value = (Array.isArray(skills) ? skills : [])
+            .filter(skill => typeof skill?.name === 'string' && skill.name.trim())
+            .sort((a, b) => a.name.localeCompare(b.name));
+    } catch (error) {
+        if (skillOptionsRequest === request) console.warn('[tasks] failed to refresh Skill options:', error);
+    } finally {
+        if (skillOptionsRequest === request) {
+            skillOptionsRequest = null;
+            skillOptionsLoading.value = false;
+        }
+    }
+};
+
+const taskConversationOptions = ref([]);
+const refreshTaskConversationOptions = async () => {
+    const dirPath = currentConfig.value?.webdav?.localChatPath;
+    if (!dirPath) {taskConversationOptions.value = []; return;}
+    try {
+        const projects = await window.api.readLocalProjects(dirPath);
+        taskConversationOptions.value = Object.values(projects.conversations || {}).map(item => ({value: item.conversationId, label: item.title || item.conversationId}));
+    } catch {taskConversationOptions.value = [];}
+};
+const changeTaskTarget = async (type) => {
+    const id = activeTaskId.value;
+    if (!id) return;
+    const patch = type === 'conversation' ? {promptKey: '', conversationId: selectedTask.value.conversationId || ''} : {promptKey: '__DEFAULT__', conversationId: ''};
+    Object.assign(currentConfig.value.tasks[id], patch);
+    await atomicSave(config => {if (config.tasks[id]) Object.assign(config.tasks[id], patch);});
+};
+const taskTargetType = computed(() => selectedTask.value?.conversationId || selectedTask.value?.promptKey === '' ? 'conversation' : 'agent');
 
 const localProjectOptions = ref([]);
 
@@ -153,25 +206,32 @@ onMounted(async () => {
     if (taskIds.length > 0) activeTaskId.value = taskIds[0];
 
     await refreshLocalProjectOptions();
+    await refreshTaskConversationOptions();
 
-    if (currentConfig.value.skillPath) {
-        try {
-            const skills = await window.api.listSkills(currentConfig.value.skillPath);
-            availableSkills.value = skills.sort((a, b) => a.name.localeCompare(b.name));
-        } catch (e) { console.error(e); }
-    }
 });
 
 onActivated(async () => {
+    taskPageActive = true;
+    // KeepAlive does not mount this page again after adding a Skill.
+    void refreshTaskSkillOptions();
     window.addEventListener('keydown', handleGlobalKeyDown);
     await refreshLocalProjectOptions();
+    await refreshTaskConversationOptions();
 });
 
 watch(() => currentConfig.value?.webdav?.localChatPath, () => {
     void refreshLocalProjectOptions();
+    void refreshTaskConversationOptions();
+});
+
+watch(() => currentConfig.value?.skillPath, () => {
+    if (taskPageActive) void refreshTaskSkillOptions();
 });
 
 onDeactivated(() => {
+    taskPageActive = false;
+    skillOptionsRequest = null;
+    skillOptionsLoading.value = false;
     window.removeEventListener('keydown', handleGlobalKeyDown);
 });
 
@@ -204,6 +264,32 @@ const selectedTask = computed(() => {
     }
     return null;
 });
+
+const dailyTriggerTimes = computed(() => getDailyTimes(selectedTask.value || {}));
+const monthlyTriggerSlots = computed(() => getMonthlySchedules(selectedTask.value || {}));
+async function saveCalendarSchedule(key, value) {
+    const taskId = activeTaskId.value;
+    if (!taskId) return;
+    let patch;
+    try { patch = normalizeTaskSchedulePatch(selectedTask.value || {}, {[key]: value}); }
+    catch (error) { ElMessage.warning(error.message); return; }
+    Object.assign(currentConfig.value.tasks[taskId], patch);
+    await atomicSave(config => { if (config.tasks[taskId]) Object.assign(config.tasks[taskId], patch); });
+}
+const changeDailyTime = (index, time) => saveCalendarSchedule('dailyTimes', dailyTriggerTimes.value.map((value, idx) => idx === index ? time : value).filter(Boolean));
+const removeDailyTime = (index) => saveCalendarSchedule('dailyTimes', dailyTriggerTimes.value.filter((_, idx) => idx !== index));
+const addDailyTime = () => {
+    const times = dailyTriggerTimes.value;
+    const available = Array.from({length: 1440}, (_, index) => `${String(Math.floor(index / 60)).padStart(2, '0')}:${String(index % 60).padStart(2, '0')}`).find(time => !times.includes(time) && time >= '09:00') || '00:00';
+    return saveCalendarSchedule('dailyTimes', [...times, available]);
+};
+const changeMonthlySlot = (index, patch) => saveCalendarSchedule('monthlySchedules', monthlyTriggerSlots.value.map((slot, idx) => idx === index ? {...slot, ...patch} : slot));
+const removeMonthlySlot = (index) => saveCalendarSchedule('monthlySchedules', monthlyTriggerSlots.value.filter((_, idx) => idx !== index));
+const addMonthlySlot = () => {
+    const slots = monthlyTriggerSlots.value;
+    const day = Array.from({length: 31}, (_, index) => index + 1).find(value => !slots.some(slot => slot.day === value && slot.time === '09:00')) || 1;
+    return saveCalendarSchedule('monthlySchedules', [...slots, {day, time: '09:00'}]);
+};
 
 let taskSaveQueue = Promise.resolve();
 
@@ -332,85 +418,119 @@ function handleRenameTask() {
     ElMessage.success(t('common.saveSuccess'));
 }
 
-function deleteTask() {
-    if (!activeTaskId.value) return;
-    ElMessageBox.confirm(t('tasks.deleteConfirm'), t('tasks.warning'), { type: 'warning', confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel') }).then(() => {
-        const idToDelete = activeTaskId.value;
-        atomicSave(config => {
+const normalizeConversationId = (value) => typeof value === 'string' ? value.trim() : '';
+
+const taskReferencesConversation = (tasks, conversationId) => Object.values(tasks || {}).some(task =>
+    normalizeConversationId(task?.conversationId) === conversationId
+);
+
+async function confirmConversationDeletion({ message, title, confirmButtonText, type = 'warning' }) {
+    let deleteConversations = false;
+    await ElMessageBox.confirm(
+        h('div', [
+            h('p', { style: 'margin: 0 0 12px;' }, message),
+            h(ElCheckbox, {
+                onChange: (value) => { deleteConversations = value === true; }
+            }, { default: () => t('tasks.deleteConversationsOption') }),
+            h('p', { style: 'margin: 6px 0 0; color: var(--el-text-color-secondary); font-size: 12px;' }, t('tasks.deleteConversationsHelp'))
+        ]),
+        title,
+        { confirmButtonText, cancelButtonText: t('common.cancel'), type }
+    );
+    return deleteConversations;
+}
+
+async function deleteUnboundConversations(conversationIds) {
+    const localPath = currentConfig.value?.webdav?.localChatPath;
+    if (!localPath || !window.api?.deleteConversation) return { removed: 0, protected: 0, failed: 0 };
+    let removed = 0;
+    let protectedCount = 0;
+    let failed = 0;
+    for (const conversationId of new Set(conversationIds.map(normalizeConversationId).filter(Boolean))) {
+        // Always inspect the latest task mapping immediately before an irreversible deletion.
+        if (taskReferencesConversation(currentConfig.value?.tasks, conversationId)) {
+            protectedCount++;
+            continue;
+        }
+        try {
+            const result = await window.api.deleteConversation({ dirPath: localPath, conversationId, deleteLegacyJson: true });
+            if (result?.removed) removed++;
+        } catch (error) {
+            failed++;
+            console.warn(`Failed to delete explicitly selected task conversation: ${conversationId}`, error);
+        }
+    }
+    return { removed, protected: protectedCount, failed };
+}
+
+async function deleteTask() {
+    const idToDelete = activeTaskId.value;
+    const task = selectedTask.value;
+    if (!idToDelete || !task) return;
+
+    try {
+        const targetConversationId = normalizeConversationId(task.conversationId);
+        const deleteConversation = targetConversationId
+            ? await confirmConversationDeletion({
+                message: t('tasks.deleteConfirm'), title: t('tasks.warning'),
+                confirmButtonText: t('common.confirm')
+            })
+            : (await ElMessageBox.confirm(t('tasks.deleteConfirm'), t('tasks.warning'), {
+                type: 'warning', confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel')
+            }), false);
+
+        await atomicSave(config => {
+            if (!config.tasks?.[idToDelete]) return;
             delete config.tasks[idToDelete];
             const remaining = Object.keys(config.tasks);
             activeTaskId.value = remaining.length > 0 ? remaining[0] : null;
         });
-        ElMessage.success(t('tasks.deleted'));
-    }).catch(() => { });
+
+        const result = deleteConversation
+            ? await deleteUnboundConversations([targetConversationId])
+            : { removed: 0, protected: 0, failed: 0 };
+        ElMessage.success(result.removed > 0 ? t('tasks.deletedWithConversations', { count: result.removed }) : t('tasks.deleted'));
+        if (result.protected > 0) ElMessage.info(t('tasks.boundConversationsKept', { count: result.protected }));
+        if (result.failed > 0) ElMessage.warning(t('tasks.conversationDeletionFailed', { count: result.failed }));
+    } catch {
+        // User cancelled.
+    }
 }
 
-// 清除历史记录与对应文件
 async function clearTaskHistory() {
-    if (!selectedTask.value || !selectedTask.value.history || selectedTask.value.history.length === 0) {
+    const taskId = activeTaskId.value;
+    const task = selectedTask.value;
+    const history = Array.isArray(task?.history) ? [...task.history] : [];
+    if (!taskId || history.length === 0) {
         ElMessage.info(t('tasks.noHistoryToClear'));
         return;
     }
 
     try {
-        await ElMessageBox.confirm(
-            t('tasks.clearHistoryConfirm'),
-            t('tasks.dangerConfirm'),
-            { confirmButtonText: t('tasks.confirmClear'), cancelButtonText: t('common.cancel'), type: 'error' }
-        );
+        const historyConversationIds = [task.conversationId, ...history.map(log => log?.conversationId)];
+        const deleteConversations = historyConversationIds.some(normalizeConversationId)
+            ? await confirmConversationDeletion({
+                message: t('tasks.clearHistoryConfirm'), title: t('tasks.dangerConfirm'),
+                confirmButtonText: t('tasks.confirmClear'), type: 'error'
+            })
+            : (await ElMessageBox.confirm(t('tasks.clearHistoryConfirm'), t('tasks.dangerConfirm'), {
+                confirmButtonText: t('tasks.confirmClear'), cancelButtonText: t('common.cancel'), type: 'error'
+            }), false);
 
-        // 提取本地路径
-        const localPath = currentConfig.value.webdav?.localChatPath;
-        let deleteCount = 0;
-
-        if (localPath) {
-            // 遍历所有带有 json 文件的日志记录，并尝试从本地删除
-            for (const log of selectedTask.value.history) {
-                if (log.conversationId) {
-                    try {
-                        const result = await window.api.deleteConversation({ dirPath: localPath, conversationId: log.conversationId, deleteLegacyJson: true });
-                        if (result?.removed) deleteCount++;
-                    } catch (err) {
-                        console.warn(`本地数据库会话删除跳过或失败: ${log.conversationId}`, err);
-                    }
-                    continue;
-                }
-
-                if (log.file && log.file.endsWith('.json')) {
-                    // 使用原生 path.join 防呆，若不可用则使用正则过滤掉双斜杠
-                    let filePath = "";
-                    if (window.api && window.api.pathJoin) {
-                        filePath = window.api.pathJoin(localPath, log.file);
-                    } else {
-                        filePath = `${localPath}/${log.file}`.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
-                    }
-
-                    try {
-                        await window.api.deleteLocalFile(filePath);
-                        deleteCount++;
-                    } catch (err) {
-                        console.warn(`本地文件删除跳过或失败: ${filePath}`, err);
-                    }
-                }
-            }
-        }
-
-        // 库中数据清空 (增加 await 确保原子保存完成)
         await atomicSave(config => {
-            config.tasks[activeTaskId.value].history = [];
+            if (config.tasks?.[taskId]) config.tasks[taskId].history = [];
         });
 
-        // 界面数据响应式更新
-        if (currentConfig.value.tasks[activeTaskId.value]) {
-            currentConfig.value.tasks[activeTaskId.value].history = [];
-        }
-
-        const msg = deleteCount > 0
-            ? t('tasks.historyClearedWithFiles', { count: deleteCount })
-            : t('tasks.historyCleared');
-        ElMessage.success(msg);
-    } catch (e) {
-        // 用户取消
+        // Old filename-only entries intentionally only lose their record: without a stable
+        // conversation ID their ownership cannot be proven, so deleting a file would be unsafe.
+        const result = deleteConversations
+            ? await deleteUnboundConversations(historyConversationIds)
+            : { removed: 0, protected: 0, failed: 0 };
+        ElMessage.success(result.removed > 0 ? t('tasks.historyClearedWithConversations', { count: result.removed }) : t('tasks.historyCleared'));
+        if (result.protected > 0) ElMessage.info(t('tasks.boundConversationsKept', { count: result.protected }));
+        if (result.failed > 0) ElMessage.warning(t('tasks.conversationDeletionFailed', { count: result.failed }));
+    } catch {
+        // User cancelled.
     }
 }
 
@@ -426,6 +546,8 @@ async function saveTaskSetting(key, value) {
 
     if (currentConfig.value.tasks[taskId]) {
         currentConfig.value.tasks[taskId][key] = value;
+        if (key === 'conversationId' && value) currentConfig.value.tasks[taskId].promptKey = '';
+        if (key === 'promptKey' && value) currentConfig.value.tasks[taskId].conversationId = '';
         if (enabledAt) {
             currentConfig.value.tasks[taskId].lastRunTime = enabledAt;
         }
@@ -434,6 +556,8 @@ async function saveTaskSetting(key, value) {
     await atomicSave(config => {
         if (!config.tasks[taskId]) return;
         config.tasks[taskId][key] = value;
+        if (key === 'conversationId' && value) config.tasks[taskId].promptKey = '';
+        if (key === 'promptKey' && value) config.tasks[taskId].conversationId = '';
         if (enabledAt) {
             config.tasks[taskId].lastRunTime = enabledAt;
         }
@@ -443,9 +567,10 @@ async function saveTaskSetting(key, value) {
 async function runTaskNow() {
     if (!activeTaskId.value) return;
     try {
-        await window.api.runTaskNow(activeTaskId.value);
+        const result = await window.api.runTaskNow(activeTaskId.value);
+        if (result === false || result?.success === false) ElMessage.error(result?.reason || '任务未启动，请检查目标会话与本地存储设置');
     } catch (error) {
-        console.error(error);
+        ElMessage.error(error?.message || '任务未启动');
     }
 }
 
@@ -578,6 +703,7 @@ async function openTaskChat(logFile, conversationId = '') {
                                     <div class="task-card-body">
                                         <el-row :gutter="20">
                                             <el-col :span="24" style="margin-bottom: 15px;">
+                                                <div v-if="taskCalendarSummary(selectedTask)" style="margin-bottom:8px;color:var(--text-secondary)">{{ taskCalendarSummary(selectedTask) }}</div>
                                                 <el-radio-group v-model="selectedTask.triggerType"
                                                     class="trigger-type-group"
                                                     @change="(val) => saveTaskSetting('triggerType', val)">
@@ -656,12 +782,15 @@ async function openTaskChat(logFile, conversationId = '') {
                                             </template>
 
                                             <template v-if="selectedTask.triggerType === 'daily'">
-                                                <el-col :span="12">
-                                                    <el-form-item :label="t('tasks.dailyTimeLabel')">
-                                                        <el-time-picker v-model="selectedTask.dailyTime" format="HH:mm"
-                                                            value-format="HH:mm"
-                                                            @change="(val) => saveTaskSetting('dailyTime', val)"
-                                                            style="width: 100%;" />
+                                                <el-col :span="24">
+                                                    <el-form-item label="每日触发时间">
+                                                        <div style="width:100%;display:flex;flex-direction:column;gap:8px">
+                                                            <div v-for="(time, idx) in dailyTriggerTimes" :key="idx" style="display:flex;gap:8px;align-items:center">
+                                                                <TaskTimePicker :key="`${activeTaskId}:daily:${idx}`" :model-value="time" @change="value => changeDailyTime(idx, value)" />
+                                                                <el-button :icon="Delete" link type="danger" @click="removeDailyTime(idx)" aria-label="删除触发时间" />
+                                                            </div>
+                                                            <el-button :icon="Plus" plain @click="addDailyTime">添加时间</el-button>
+                                                        </div>
                                                     </el-form-item>
                                                 </el-col>
                                             </template>
@@ -701,26 +830,23 @@ async function openTaskChat(logFile, conversationId = '') {
                                             </template>
 
                                             <template v-if="selectedTask.triggerType === 'monthly'">
-                                                <el-col :span="12">
-                                                    <el-form-item :label="t('tasks.monthlyDayLabel')">
-                                                        <el-select :model-value="selectedTask.monthlyDays || []"
-                                                            multiple clearable placeholder="请选择触发日期 (可多选)"
-                                                            @change="(val) => { selectedTask.monthlyDays = val; saveTaskSetting('monthlyDays', val) }"
-                                                            style="width: 100%;">
-                                                            <el-option v-for="day in 31" :key="day" :label="`${day}日`"
-                                                                :value="day" />
-                                                        </el-select>
-                                                    </el-form-item>
-                                                </el-col>
-                                                <el-col :span="12">
-                                                    <el-form-item :label="t('tasks.monthlyTimeLabel')">
-                                                        <el-time-picker v-model="selectedTask.monthlyTime"
-                                                            format="HH:mm" value-format="HH:mm"
-                                                            @change="(val) => saveTaskSetting('monthlyTime', val)"
-                                                            style="width: 100%;" />
+                                                <el-col :span="24">
+                                                    <el-form-item label="每月触发时间">
+                                                        <div style="width:100%;display:flex;flex-direction:column;gap:8px">
+                                                            <div v-for="(slot, idx) in monthlyTriggerSlots" :key="idx" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                                                                <el-select :model-value="slot.day" style="width:100px" @change="day => changeMonthlySlot(idx, {day})">
+                                                                    <el-option v-for="day in 31" :key="day" :label="`${day}日`" :value="day" />
+                                                                </el-select>
+                                                                <TaskTimePicker :key="`${activeTaskId}:monthly:${idx}`" :model-value="slot.time" @change="time => changeMonthlySlot(idx, {time})" />
+                                                                <el-button :icon="Delete" link type="danger" @click="removeMonthlySlot(idx)" aria-label="删除触发时间" />
+                                                            </div>
+                                                            <el-button :icon="Plus" plain @click="addMonthlySlot">添加日期与时间</el-button>
+                                                            <span style="font-size:12px;color:var(--text-secondary)">每项独立触发，当月不存在的日期自动跳过。</span>
+                                                        </div>
                                                     </el-form-item>
                                                 </el-col>
                                             </template>
+
                                             <el-col :span="24" style="margin-top: 12px;">
                                                 <el-form-item>
                                                     <div style="width: 100%; display: flex; flex-direction: column; gap: 8px;">
@@ -749,7 +875,18 @@ async function openTaskChat(logFile, conversationId = '') {
                                         </el-icon> <span>{{ t('tasks.executionContentTitle') }}</span>
                                     </div>
                                     <div class="task-card-body">
-                                        <el-form-item>
+                                        <el-form-item label="目标类型">
+                                            <el-radio-group :model-value="taskTargetType" @change="changeTaskTarget">
+                                                <el-radio-button value="agent">智能体</el-radio-button>
+                                                <el-radio-button value="conversation" :disabled="!currentConfig.webdav?.localChatPath">本地会话</el-radio-button>
+                                            </el-radio-group>
+                                        </el-form-item>
+                                        <el-form-item v-if="taskTargetType === 'conversation'" label="目标会话（需开启本地存储）">
+                                            <el-select v-model="selectedTask.conversationId" filterable :disabled="!currentConfig.webdav?.localChatPath" @visible-change="val => val && refreshTaskConversationOptions()" @change="val => saveTaskSetting('conversationId', val)" style="width: 100%;">
+                                                <el-option v-for="item in taskConversationOptions" :key="item.value" :label="item.label" :value="item.value" />
+                                            </el-select>
+                                        </el-form-item>
+                                        <el-form-item v-if="taskTargetType === 'agent'">
                                             <template #label>{{ t('tasks.targetPromptLabel') }} <el-tooltip
                                                     :content="t('tasks.targetPromptTooltip')"><el-icon>
                                                         <InfoFilled />
@@ -812,7 +949,8 @@ async function openTaskChat(logFile, conversationId = '') {
                                             <el-col :span="12">
                                                 <el-form-item :label="t('tasks.overrideSkillsLabel')">
                                                     <el-select v-model="selectedTask.extraSkills" multiple filterable
-                                                        clearable :reserve-keyword="false"
+                                                        clearable :reserve-keyword="false" :loading="skillOptionsLoading"
+                                                        @visible-change="visible => visible && refreshTaskSkillOptions()"
                                                         @change="(val) => saveTaskSetting('extraSkills', val)"
                                                         style="width: 100%;"
                                                         :placeholder="t('tasks.overrideSkillsPlaceholder')">

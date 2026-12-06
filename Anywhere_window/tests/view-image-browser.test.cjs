@@ -107,7 +107,9 @@ app
     await assert.rejects(view({ file_path: inputPaths[0] }, null, controller.signal), {
       name: 'AbortError'
     })
-    const getPayload = /const getViewImagePayload =[^;]+;/.exec(vue)[0]
+    const batch = await view({ file_paths: [...inputPaths, path.join(temp, 'missing.png')] })
+    assert.equal(batch.images.length, 2)
+    assert.equal(batch.failures.length, 1)
     const messageStart = vue.indexOf('const createViewImageMessage =')
     const message = vue.slice(
       messageStart,
@@ -120,9 +122,28 @@ app
     await win.loadURL(
       'data:text/html,<html><body>Isolated synthetic image codec test</body></html>'
     )
+    assert.match(vue, /optimizeSubAgentImage: prepareViewImagePayload/)
+    const helper = (await import(require('node:url').pathToFileURL(path.join(path.dirname(backendPath), 'subAgentRequest.js')))).prepareSubAgentImageMessage
+    await win.webContents.executeJavaScript(`${source.replaceAll('export async function', 'async function')}
+      window.__AGENT_API__ = { optimizeSubAgentImage: prepareViewImagePayload }; void 0;`)
+    let optimize
+    if (desktop) {
+      const ipc = fs.readFileSync(path.join(root, 'main', 'ipcHandler.js'), 'utf8')
+      const bind = vm.runInNewContext(ipc.slice(ipc.indexOf('function bindSubAgentImageCodec('), ipc.indexOf('function getLiveSignalKey(')) + '\nbindSubAgentImageCodec')
+      optimize = bind({senderFrame: win.webContents.mainFrame, sender: win.webContents}, {}).optimizeSubAgentImage
+    } else {
+      const preload = fs.readFileSync(path.join(path.dirname(backendPath), 'window_preload.js'), 'utf8')
+      assert.match(preload, /optimizeSubAgentImage: window\.__AGENT_API__\?\.optimizeSubAgentImage/)
+      optimize = (result) => win.webContents.executeJavaScript(`(async () => (await window.__AGENT_API__.optimizeSubAgentImage(${JSON.stringify(result)}))?.dataUrl ?? null)()`).then(dataUrl => ({dataUrl}))
+    }
+    const unoptimized = await helper(batch, 'uncoded')
+    const optimized = await helper(batch, 'coded', optimize)
+    assert.equal(optimized.content.length, unoptimized.content.length)
+    assert.ok(JSON.stringify(optimized).length < JSON.stringify(unoptimized).length / 4)
+    assert.match(optimized.content[2].image_url.url, /^data:image\/png;base64,/)
     const report = await win.webContents.executeJavaScript(`(async () => {
-    ${source.replace('export async function', 'async function')}
-    ${getPayload}
+    ${source.replaceAll('export async function', 'async function')}
+    const getViewImagePayload = prepareViewImagePayload;
     const messageIdCounter = {value: 1};
     const createConversationStorageId = () => 'synthetic-image-storage';
     ${message}
@@ -147,10 +168,15 @@ app
         c.getContext('2d').drawImage(decoded, 0, 0);
         check(c.getContext('2d').getImageData(0, 0, 1, 1).data[3] === 0, 'alpha lost');
       }
-      const stored = createViewImageMessage('synthetic-call', output);
+      const stored = createViewImageMessage('synthetic-call', {images: [output]});
       check(stored.content[1].image_url.url === output.dataUrl && stored.storageId === 'synthetic-image-storage', 'optimized bytes not used by durable message');
       rows.push({name: i ? 'alpha PNG' : 'opaque PNG', from: input.display.bytes, to: output.bytes, mime: output.mimeType});
     }
+    const batch = await prepareViewImageBatch(${JSON.stringify(batch)});
+    const combined = createViewImageMessage('synthetic-batch', batch);
+    check(combined.content.length === 3 && combined.sourceToolCallId === 'synthetic-batch', 'batch must be one message with two images');
+    check(combined.content.slice(1).every((part, i) => part.image_url.url === batch.images[i].dataUrl), 'batch must keep optimized image order');
+    check(batch.displayText.includes('Viewed 2/3'), 'batch partial failure should be reported');
     const c = document.createElement('canvas'); c.width = 900; c.height = 500;
     const ctx = c.getContext('2d');
     const gradient = ctx.createLinearGradient(0, 0, 900, 500); gradient.addColorStop(0, '#246'); gradient.addColorStop(1, '#fea');

@@ -8,6 +8,7 @@ import DOMPurify from 'dompurify';
 
 import { formatTimestamp, formatMessageText, sanitizeToolArgs, formatToolResult } from '../utils/formatters.js';
 import ChoiceCard from './ChoiceCard.vue';
+import ForkIcon from './ForkIcon.vue';
 
 let html2canvasPromise = null;
 const loadHtml2Canvas = () => {
@@ -32,7 +33,7 @@ const props = defineProps({
   isAutoApprove: Boolean,
 });
 
-const emit = defineEmits(['copy-text', 're-ask', 'delete-message', 'toggle-collapse', 'avatar-click', 'edit-message', 'edit-message-requested', 'edit-finished', 'cancel-tool-call', 'confirm-tool', 'reject-tool', 'update-auto-approve', 'submit-choice', 'restore-compact']);
+const emit = defineEmits(['copy-text', 're-ask', 'delete-message', 'toggle-collapse', 'avatar-click', 'edit-message', 'edit-message-requested', 'fork-message', 'edit-finished', 'cancel-tool-call', 'confirm-tool', 'reject-tool', 'update-auto-approve', 'submit-choice', 'restore-compact']);
 const editInputRef = ref(null);
 const isEditing = ref(false);
 
@@ -312,6 +313,8 @@ const onCopyImage = async () => {
 
 // 如果是最后一条消息 && 正在加载 && 没有正在进行的思考内容
 const preparingStatusText = computed(() => {
+  if (props.message?.status === 'requesting') return '正在连接并等待响应…';
+  if (props.message?.status === 'waiting-output') return '已连接，等待回复…';
   if (props.message?.status === 'retrying') return props.message?.retryMessage || '网络异常，正在自动重试…';
   return '';
 });
@@ -810,6 +813,9 @@ const truncateFilename = (filename, maxLength = 30) => {
                 </el-tooltip>
                 <el-button v-if="isEditable" :icon="Edit" @click="emit('edit-message-requested', index)" size="small"
                   circle />
+                <el-tooltip content="Fork 会话" placement="top" :show-after="500">
+                  <el-button :icon="ForkIcon" @click="emit('fork-message', index)" size="small" circle />
+                </el-tooltip>
                 <el-button v-if="shouldShowCollapseButton" :icon="isCollapsed ? CaretBottom : CaretTop"
                   @click="onToggleCollapse($event)" size="small" circle />
                 <el-button v-if="isLastMessage" :icon="Refresh" @click="onReAsk" size="small" circle />
@@ -951,6 +957,9 @@ const truncateFilename = (filename, maxLength = 30) => {
               </el-tooltip>
               <el-button v-if="isEditable" :icon="Edit" @click="emit('edit-message-requested', index)" size="small"
                 circle />
+                <el-tooltip content="Fork 会话" placement="top" :show-after="500">
+                  <el-button :icon="ForkIcon" @click="emit('fork-message', index)" size="small" circle />
+                </el-tooltip>
               <el-button v-if="shouldShowCollapseButton" :icon="isCollapsed ? CaretBottom : CaretTop"
                 @click="onToggleCollapse($event)" size="small" circle />
               <el-button v-if="isLastMessage" :icon="Refresh" @click="onReAsk" size="small" circle />

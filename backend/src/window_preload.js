@@ -148,6 +148,12 @@ const invokeConversationLeaseHeartbeat = (input = {}) => {
     return conversationLeaseHeartbeatPromise;
 };
 
+let conversationTaskCallback = null;
+const pendingConversationTasks = [];
+ipcRenderer.on('conversation-task-run', (_event, input) => {
+    if (conversationTaskCallback) conversationTaskCallback(input);
+    else if (pendingConversationTasks.length < 8) pendingConversationTasks.push(input);
+});
 window.preload = {
     receiveMsg: (callback) => {
         ipcRenderer.on(channel, (event, data) => {
@@ -164,6 +170,10 @@ window.preload = {
                 callback(safeData);
             }
         });
+    },
+    onConversationTask: (callback) => {
+        conversationTaskCallback = callback;
+        for (const task of pendingConversationTasks.splice(0)) callback(task);
     },
     onAppendMessage: (callback) => {
         ipcRenderer.on('window-append-msg', (event, data) => {
@@ -256,13 +266,22 @@ window.api = {
     },
     copyText,
     handleFilePath,
+    getDroppedFilePath: file => {
+        // New hosts expose native File paths through webUtils; old hosts use File.path.
+        try { return require('electron').webUtils?.getPathForFile(file) || ''; } catch { return ''; }
+    },
     sendfileDirect,
     saveFile,
     renameLocalFile,
     listJsonFiles,
     writeLocalFile,
+    listConversationReferences: (dirPath = '') => invokeConversationRpc('listConversationReferences', dirPath),
     listLocalConversations: (...args) => invokeConversationRpc('listLocalConversations', ...args),
     migrateJsonConversation: (input = {}) => invokeConversationRpc('migrateJsonConversation', input),
+    forkConversation: (input = {}) => invokeConversationRpc('forkConversation', input),
+    openConversationWindow: (input = {}) => invokeConversationRpc('openConversationWindow', input),
+    notifyConversationTaskReady: () => utools.sendToParent('conversation-task-ready', {senderId, capability: conversationRpcCapability}),
+    reportConversationTask: (input) => utools.sendToParent('conversation-task-receipt', {...input, senderId, capability: conversationRpcCapability}),
     createConversation: (input = {}) => invokeConversationRpc('createConversation', input),
     openConversation: (input = {}) => invokeConversationRpc('openConversation', input),
     loadConversationPage: (input = {}) => invokeConversationRpc('loadConversationPage', input),
@@ -323,6 +342,7 @@ window.api = {
     desktopCaptureSources: utools.desktopCaptureSources,
     copyImage: utools.copyImage,
     getMcpToolCache,
+    refreshMemoryTools: () => getMcpModule().refreshMemoryTools(),
     initializeMcpClient: async (activeServerConfigs) => {
         const { initializeMcpClient } = getMcpModule();
         try {
@@ -390,7 +410,7 @@ window.api = {
     },
     invokeMcpTool: async (toolName, toolArgs, signal, context = null) => {
         const { invokeMcpTool } = getMcpModule();
-        const extContext = context ? { ...context, senderId } : { senderId };
+        const extContext = { ...context, senderId, optimizeSubAgentImage: window.__AGENT_API__?.optimizeSubAgentImage };
         return await invokeMcpTool(toolName, toolArgs, signal, extContext);
     },
     saveMcpToolCache,
@@ -585,7 +605,7 @@ window.api = {
                 'sub_agent',
                 result.subAgentArgs,
                 signal,
-                globalContext
+                { ...globalContext, optimizeSubAgentImage: window.__AGENT_API__?.optimizeSubAgentImage }
             );
         }
 

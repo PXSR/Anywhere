@@ -12,14 +12,13 @@ const {
   registerConversation,
   removeConversation: removeConversationFromProjects,
   updateConversation,
-  writeLocalProjects,
+  mutateLocalProjects,
   writeLocalProjectsBestEffort
 } = require('./projects.js');
 
 const SCHEMA_VERSION = 1
 const DB_EXTENSION = '.db'
 const MIGRATION_LOCK_TTL_MS = 2 * 60 * 1000
-const WRITE_LEASE_TTL_MS = 20 * 1000
 const DEFAULT_BUSY_TIMEOUT_MS = 4000
 const ATTACHMENT_REF_KEY = '__anywhere_attachment_ref'
 
@@ -198,7 +197,21 @@ async function synchronizeLocalProjectsWithDatabases(dirPath) {
     nextProjects = registerConversation(nextProjects, descriptor)
   }
   if (JSON.stringify(nextProjects) !== JSON.stringify(projects)) {
-    await writeLocalProjects(normalizedDir, nextProjects)
+    const committed = await mutateLocalProjects(normalizedDir, async current => {
+      let next = current
+      for (const [id, previous] of Object.entries(projects.conversations || {})) {
+        if (!nextProjects.conversations?.[id] && JSON.stringify(current.conversations?.[id]) === JSON.stringify(previous)) next = removeConversationFromProjects(next, id)
+      }
+      for (const [id, descriptor] of selectedDescriptors.entries()) {
+        // A conversation deleted after the directory scan must not be resurrected in the index.
+        try { await fs.access(path.join(normalizedDir, descriptor.dbFile)) }
+        catch (error) { if (error?.code === 'ENOENT') continue; throw error }
+        const latest = next.conversations?.[id]
+        if (!latest || Number(descriptor.revision) >= Number(latest.revision)) next = registerConversation(next, descriptor)
+      }
+      return next
+    })
+    nextProjects = committed.data
   }
   return nextProjects
 }
@@ -345,22 +358,6 @@ function withTransaction(db, callback, mode = 'IMMEDIATE') {
 }
 
 
-function getActiveWriteLease(db) {
-  const lease = db.prepare("SELECT holder_instance_id, holder_app, lease_epoch, expires_at FROM write_lease WHERE resource = 'conversation'").get()
-  if (!lease || new Date(lease.expires_at).getTime() <= Date.now()) return null
-  return lease
-}
-
-function assertConversationWriteLease(db, { holderInstanceId = '', leaseEpoch = null } = {}) {
-  const lease = getActiveWriteLease(db)
-  if (!lease) return null
-  const holder = normalizeText(holderInstanceId).trim()
-  const epoch = Number(leaseEpoch)
-  if (!holder || !Number.isFinite(epoch) || lease.holder_instance_id !== holder || Number(lease.lease_epoch) !== epoch) {
-    throw new Error('conversation_write_lease_lost')
-  }
-  return lease
-}
 
 function parseDataUrl(value) {
   if (typeof value !== 'string') return null
@@ -1116,9 +1113,10 @@ async function migrateJsonConversation({ dirPath, jsonBasename, instanceId = '',
     }
     await fs.rename(tempPath, finalPath)
 
-    const project = findProjectByBasename(projects, legacyJson)
-    projects = registerConversation(projects, descriptor, { projectId: project?.id || '', projectName: project?.name || '' })
-    await writeLocalProjects(normalizedDir, projects)
+    await mutateLocalProjects(normalizedDir, current => {
+      const project = findProjectByBasename(current, legacyJson)
+      return registerConversation(current, descriptor, { projectId: project?.id || '', projectName: project?.name || '' })
+    })
     return { ok: true, migrated: true, descriptor, databasePath: finalPath }
   } finally {
     if (lockHandle) await lockHandle.close().catch(() => {})
@@ -1153,9 +1151,51 @@ async function createConversation({ dirPath, title, sessionData = {}, projectId 
     db.close()
   }
   await fs.rename(tempPath, databasePath)
-  const projects = registerConversation(await readLocalProjects(normalizedDir), descriptor, { projectId, projectName })
-  await writeLocalProjects(normalizedDir, projects)
+  await mutateLocalProjects(normalizedDir, current => registerConversation(current, descriptor, { projectId, projectName }))
   return { ok: true, descriptor, databasePath }
+}
+
+const forkQueues = new Map()
+
+async function forkConversationInDirectory({dirPath, conversationId, uiMessageId} = {}) {
+  const opened = await openConversation({dirPath, reference: conversationId, activeOnly: false, pageSize: 0})
+  const source = opened.sessionData
+  const uiIndex = source.chat_show.findIndex(message => message.uiStorageId === uiMessageId)
+  const target = source.chat_show[uiIndex]
+  if (!target || !['user', 'assistant'].includes(target.role) || !target.storageId) throw new Error('conversation_fork_message_not_found')
+  const historyIndex = source.fullHistory.findIndex(message => message.storageId === target.storageId)
+  if (historyIndex < 0) throw new Error('conversation_fork_message_not_found')
+  let end = historyIndex + 1
+  // Tool results belong to their assistant bubble and must not become dangling calls.
+  const calls = new Set((source.fullHistory[historyIndex].tool_calls || []).map(call => call.id))
+  while (end < source.fullHistory.length && source.fullHistory[end].role === 'tool'
+    && calls.has(source.fullHistory[end].tool_call_id)) end++
+  const projects = await readLocalProjects(dirPath)
+  const base = opened.descriptor.title.replace(/^fork\d*-/, '')
+  const titles = new Set(Object.values(projects.conversations || {}).map(item => item.title))
+  let index = 0, title
+  do { title = `fork${index === 0 ? '' : index}-${base}`; index++ } while (titles.has(title))
+  const fullHistory = source.fullHistory.slice(0, end)
+  const chatShow = source.chat_show.slice(0, uiIndex + 1)
+  const timestamp = nowIso()
+  const sessionData = {...source, fullHistory, chat_show: chatShow, history: [], conversationStorage: null,
+    basic_msg: {code: source.CODE || 'AI', type: 'conversation', payload: ''},
+    sessionMetadata: {title, createdAt: timestamp, updatedAt: timestamp},
+    promptDraft: '', draftFileList: [], pendingAppendBuffer: [], pendingRemoteConfigPatch: null,
+    taskList: [], subAgentTasks: [], subAgentDetails: {}, compactArchives: (source.compactArchives || []).filter(item => fullHistory.some(message => message.role === 'compaction' && message.snapshotId === item.id)), conversationOwnerId: crypto.randomUUID()}
+  const projectId = projects.projects.find(project => project.conversationIds.includes(conversationId))?.id || ''
+  const created = await createConversation({dirPath, title, sessionData, projectId})
+  return openConversation({dirPath, reference: created.descriptor.conversationId, activeOnly: true, pageSize: 200})
+}
+
+async function forkConversation(input = {}) {
+  if (!normalizeText(input.dirPath).trim()) throw new Error('conversation_local_dir_required')
+  const directory = path.resolve(input.dirPath)
+  const previous = forkQueues.get(directory) || Promise.resolve()
+  const running = previous.catch(() => {}).then(() => forkConversationInDirectory({...input, dirPath: directory}))
+  forkQueues.set(directory, running)
+  try { return await running }
+  finally { if (forkQueues.get(directory) === running) forkQueues.delete(directory) }
 }
 
 async function openConversation({ dirPath, reference, activeOnly = true, pageSize = 200 } = {}) {
@@ -1319,7 +1359,7 @@ async function getConversationRequestMessages({ dirPath, conversationId } = {}) 
 }
 
 
-async function saveConversationSnapshot({ dirPath, conversationId, expectedRevision, holderInstanceId = '', leaseEpoch = null, sessionData = {}, title = '' } = {}) {
+async function saveConversationSnapshot({ dirPath, conversationId, sessionData = {}, title = '' } = {}) {
   const projects = await readLocalProjects(dirPath)
   const descriptor = findConversation(projects, conversationId)
   if (!descriptor) throw new Error('conversation_not_found')
@@ -1330,12 +1370,7 @@ async function saveConversationSnapshot({ dirPath, conversationId, expectedRevis
     const prepared = prepareMigrationMessages(fullHistory, chatShow)
     const result = withTransaction(db, () => {
       const row = getConversationRow(db)
-      assertConversationWriteLease(db, { holderInstanceId, leaseEpoch })
-      if (Number.isFinite(Number(expectedRevision)) && Number(expectedRevision) !== Number(row.revision)) {
-        const error = new Error('conversation_revision_conflict')
-        error.currentRevision = row.revision
-        throw error
-      }
+
 
       const activeStart = getActiveMessageStart(db)
       const pagingState = state?.conversationStorage && typeof state.conversationStorage === 'object'
@@ -1389,7 +1424,7 @@ async function saveConversationSnapshot({ dirPath, conversationId, expectedRevis
       return { revision: nextRevision, title: nextTitle, updatedAt }
     })
 
-    const warning = await writeLocalProjectsBestEffort(dirPath, updateConversation(projects, conversationId, {
+    const warning = await writeLocalProjectsBestEffort(dirPath, current => updateConversation(current, conversationId, {
       title: result.title,
       revision: result.revision,
       updatedAt: result.updatedAt
@@ -1406,7 +1441,7 @@ async function saveConversationSnapshot({ dirPath, conversationId, expectedRevis
 }
 
 
-async function saveConversationState({ dirPath, conversationId, expectedRevision, holderInstanceId = '', leaseEpoch = null, state = {}, uiMessages = null, title = '' } = {}) {
+async function saveConversationState({ dirPath, conversationId, state = {}, uiMessages = null, title = '' } = {}) {
   const projects = await readLocalProjects(dirPath)
   const descriptor = findConversation(projects, conversationId)
   if (!descriptor) throw new Error('conversation_not_found')
@@ -1415,12 +1450,7 @@ async function saveConversationState({ dirPath, conversationId, expectedRevision
     initializeSchema(db)
     const result = withTransaction(db, () => {
       const row = getConversationRow(db)
-      assertConversationWriteLease(db, { holderInstanceId, leaseEpoch })
-      if (Number.isFinite(Number(expectedRevision)) && Number(expectedRevision) !== Number(row.revision)) {
-        const error = new Error('conversation_revision_conflict')
-        error.currentRevision = row.revision
-        throw error
-      }
+
       writeState(db, state)
       if (Array.isArray(uiMessages)) {
         const compactOrder = db.prepare("SELECT ui_order FROM ui_messages WHERE role_code = 'compaction' ORDER BY ui_order DESC LIMIT 1").get()?.ui_order || 0
@@ -1435,13 +1465,12 @@ async function saveConversationState({ dirPath, conversationId, expectedRevision
         .run(nextTitle, nowIso(), nextRevision, conversationId)
       return { revision: nextRevision, title: nextTitle }
     })
-    const nextProjects = updateConversation(projects, conversationId, { title: result.title, revision: result.revision, updatedAt: nowIso() })
-    const warning = await writeLocalProjectsBestEffort(dirPath, nextProjects)
+    const warning = await writeLocalProjectsBestEffort(dirPath, current => updateConversation(current, conversationId, { title: result.title, revision: result.revision, updatedAt: nowIso() }))
     return { ok: true, ...result, ...(warning ? { warning } : {}) }
   } finally { db.close() }
 }
 
-async function repairConversationUiLinks({ dirPath, conversationId, expectedRevision, holderInstanceId = '', leaseEpoch = null } = {}) {
+async function repairConversationUiLinks({ dirPath, conversationId, } = {}) {
   const projects = await readLocalProjects(dirPath)
   const descriptor = findConversation(projects, conversationId)
   if (!descriptor) throw new Error('conversation_not_found')
@@ -1452,12 +1481,7 @@ async function repairConversationUiLinks({ dirPath, conversationId, expectedRevi
   try {
     initializeSchema(inspectDb)
     initialRow = getConversationRow(inspectDb)
-    assertConversationWriteLease(inspectDb, { holderInstanceId, leaseEpoch })
-    if (Number.isFinite(Number(expectedRevision)) && Number(expectedRevision) !== Number(initialRow.revision)) {
-      const error = new Error('conversation_revision_conflict')
-      error.currentRevision = initialRow.revision
-      throw error
-    }
+
     preview = repairUiMessageLinks(inspectDb, { apply: false })
   } finally { inspectDb.close() }
 
@@ -1480,7 +1504,7 @@ async function repairConversationUiLinks({ dirPath, conversationId, expectedRevi
   await fs.rm(snapshotPath, { force: true })
   const backupDb = openDatabase(databasePath)
   try {
-    assertConversationWriteLease(backupDb, { holderInstanceId, leaseEpoch })
+
     await sqliteBackup(backupDb, snapshotPath)
   } finally { backupDb.close() }
 
@@ -1490,9 +1514,9 @@ async function repairConversationUiLinks({ dirPath, conversationId, expectedRevi
     initializeSchema(db)
     result = withTransaction(db, () => {
       const row = getConversationRow(db)
-      assertConversationWriteLease(db, { holderInstanceId, leaseEpoch })
+
       if (Number(row.revision) !== Number(initialRow.revision)) {
-        const error = new Error('conversation_revision_conflict')
+        const error = new Error('conversation_changed_during_repair')
         error.currentRevision = row.revision
         throw error
       }
@@ -1513,7 +1537,7 @@ async function repairConversationUiLinks({ dirPath, conversationId, expectedRevi
     })
   } finally { db.close() }
 
-  const warning = await writeLocalProjectsBestEffort(dirPath, updateConversation(projects, conversationId, {
+  const warning = await writeLocalProjectsBestEffort(dirPath, current => updateConversation(current, conversationId, {
     title: result.title,
     revision: result.revision,
     updatedAt: result.updatedAt
@@ -1523,7 +1547,7 @@ async function repairConversationUiLinks({ dirPath, conversationId, expectedRevi
 
 
 
-async function appendMessages({ dirPath, conversationId, holderInstanceId = '', leaseEpoch = null, messages = [] } = {}) {
+async function appendMessages({ dirPath, conversationId, messages = [] } = {}) {
   if (!Array.isArray(messages) || messages.length === 0) return { ok: true, messageIds: [] }
   const descriptor = findConversation(await readLocalProjects(dirPath), conversationId)
   if (!descriptor) throw new Error('conversation_not_found')
@@ -1531,7 +1555,7 @@ async function appendMessages({ dirPath, conversationId, holderInstanceId = '', 
   try {
     initializeSchema(db)
     return withTransaction(db, () => {
-      assertConversationWriteLease(db, { holderInstanceId, leaseEpoch })
+
       let ordinal = Number(db.prepare('SELECT COALESCE(MAX(ordinal), 0) AS value FROM messages').get()?.value) || 0
       const messageIds = messages.map((message) => insertMessage(db, message, ++ordinal))
       db.prepare('UPDATE conversation SET updated_at = ? WHERE conversation_id = ?').run(nowIso(), conversationId)
@@ -1540,14 +1564,14 @@ async function appendMessages({ dirPath, conversationId, holderInstanceId = '', 
   } finally { db.close() }
 }
 
-async function updateMessage({ dirPath, conversationId, holderInstanceId = '', leaseEpoch = null, storageId, message } = {}) {
+async function updateMessage({ dirPath, conversationId, storageId, message } = {}) {
   const descriptor = findConversation(await readLocalProjects(dirPath), conversationId)
   if (!descriptor) throw new Error('conversation_not_found')
   const db = openDatabase(resolveDatabasePath(dirPath, descriptor.dbFile))
   try {
     initializeSchema(db)
     return withTransaction(db, () => {
-      assertConversationWriteLease(db, { holderInstanceId, leaseEpoch })
+
       const existing = db.prepare('SELECT ordinal FROM messages WHERE message_uuid = ?').get(storageId)
       if (!existing) throw new Error('conversation_message_not_found')
       db.prepare('DELETE FROM messages WHERE message_uuid = ?').run(storageId)
@@ -1557,14 +1581,14 @@ async function updateMessage({ dirPath, conversationId, holderInstanceId = '', l
   } finally { db.close() }
 }
 
-async function truncateMessages({ dirPath, conversationId, holderInstanceId = '', leaseEpoch = null, fromStorageId, inclusive = true } = {}) {
+async function truncateMessages({ dirPath, conversationId, fromStorageId, inclusive = true } = {}) {
   const descriptor = findConversation(await readLocalProjects(dirPath), conversationId)
   if (!descriptor) throw new Error('conversation_not_found')
   const db = openDatabase(resolveDatabasePath(dirPath, descriptor.dbFile))
   try {
     initializeSchema(db)
     return withTransaction(db, () => {
-      assertConversationWriteLease(db, { holderInstanceId, leaseEpoch })
+
       const row = db.prepare('SELECT ordinal FROM messages WHERE message_uuid = ?').get(fromStorageId)
       if (!row) throw new Error('conversation_message_not_found')
       const result = db.prepare(`DELETE FROM messages WHERE ordinal ${inclusive ? '>=' : '>'} ?`).run(row.ordinal)
@@ -1573,7 +1597,7 @@ async function truncateMessages({ dirPath, conversationId, holderInstanceId = ''
   } finally { db.close() }
 }
 
-async function deleteMessages({ dirPath, conversationId, holderInstanceId = '', leaseEpoch = null, storageIds = [] } = {}) {
+async function deleteMessages({ dirPath, conversationId, storageIds = [] } = {}) {
   const ids = Array.isArray(storageIds) ? storageIds.map((id) => normalizeText(id).trim()).filter(Boolean) : []
   if (!ids.length) return { ok: true, removed: 0 }
   const descriptor = findConversation(await readLocalProjects(dirPath), conversationId)
@@ -1582,7 +1606,7 @@ async function deleteMessages({ dirPath, conversationId, holderInstanceId = '', 
   try {
     initializeSchema(db)
     return withTransaction(db, () => {
-      assertConversationWriteLease(db, { holderInstanceId, leaseEpoch })
+
       const stmt = db.prepare('DELETE FROM messages WHERE message_uuid = ?')
       let removed = 0
       for (const id of ids) removed += Number(stmt.run(id).changes) || 0
@@ -1591,14 +1615,14 @@ async function deleteMessages({ dirPath, conversationId, holderInstanceId = '', 
   } finally { db.close() }
 }
 
-async function replaceActiveMessages({ dirPath, conversationId, holderInstanceId = '', leaseEpoch = null, messages = [] } = {}) {
+async function replaceActiveMessages({ dirPath, conversationId, messages = [] } = {}) {
   const descriptor = findConversation(await readLocalProjects(dirPath), conversationId)
   if (!descriptor) throw new Error('conversation_not_found')
   const db = openDatabase(resolveDatabasePath(dirPath, descriptor.dbFile))
   try {
     initializeSchema(db)
     return withTransaction(db, () => {
-      assertConversationWriteLease(db, { holderInstanceId, leaseEpoch })
+
       const activeStart = getActiveMessageStart(db)
       if (activeStart > 0) db.prepare('DELETE FROM messages WHERE ordinal >= ?').run(activeStart)
       else db.exec('DELETE FROM messages')
@@ -1613,9 +1637,6 @@ async function restoreConversationCompaction({
   dirPath,
   conversationId,
   snapshotId,
-  expectedRevision,
-  holderInstanceId = '',
-  leaseEpoch = null,
   pageSize = 200
 } = {}) {
   const projects = await readLocalProjects(dirPath)
@@ -1629,12 +1650,7 @@ async function restoreConversationCompaction({
     initializeSchema(db)
     const result = withTransaction(db, () => {
       const row = getConversationRow(db)
-      assertConversationWriteLease(db, { holderInstanceId, leaseEpoch })
-      if (Number.isFinite(Number(expectedRevision)) && Number(expectedRevision) !== Number(row.revision)) {
-        const error = new Error('conversation_revision_conflict')
-        error.currentRevision = row.revision
-        throw error
-      }
+
 
       const outermost = db.prepare(`
         SELECT c.summary_id, c.message_uuid, m.ordinal
@@ -1711,7 +1727,7 @@ async function restoreConversationCompaction({
       updatedAt: row.updated_at
     }
     try {
-      await writeLocalProjects(dirPath, updateConversation(projects, conversationId, {
+      await mutateLocalProjects(dirPath, current => updateConversation(current, conversationId, {
         title: result.title,
         revision: result.revision,
         updatedAt: result.updatedAt
@@ -1772,24 +1788,17 @@ async function renameConversation({
   try {
     withTransaction(db, () => {
       const row = getConversationRow(db)
-      assertConversationWriteLease(db, { holderInstanceId, leaseEpoch })
-      if (Number.isFinite(Number(expectedRevision)) && Number(expectedRevision) !== Number(row.revision)) {
-        const error = new Error('conversation_revision_conflict')
-        error.currentRevision = row.revision
-        throw error
-      }
+
       revision = Number(row.revision) + 1
       db.prepare('UPDATE conversation SET title = ?, updated_at = ?, revision = ? WHERE conversation_id = ?')
         .run(nextTitle, updatedAt, revision, conversationId)
     })
   } finally { db.close() }
-  const assignedProjects = assignConversationProject(projects, conversationId, projectId)
-  const nextProjects = updateConversation(assignedProjects, conversationId, { title: nextTitle, revision, updatedAt })
-  await writeLocalProjects(dirPath, nextProjects)
+  await mutateLocalProjects(dirPath, current => updateConversation(assignConversationProject(current, conversationId, projectId), conversationId, { title: nextTitle, revision, updatedAt }))
   return { ok: true, conversationId, title: nextTitle, dbFile: descriptor.dbFile, revision, updatedAt }
 }
 
-async function deleteConversation({ dirPath, conversationId, holderInstanceId = '', leaseEpoch = null, deleteLegacyJson = false } = {}) {
+async function deleteConversation({ dirPath, conversationId, deleteLegacyJson = false } = {}) {
   const projects = await readLocalProjects(dirPath)
   const descriptor = findConversation(projects, conversationId)
   if (!descriptor) return { ok: true, removed: false }
@@ -1797,78 +1806,30 @@ async function deleteConversation({ dirPath, conversationId, holderInstanceId = 
   const db = openDatabase(databasePath)
   try {
     initializeSchema(db)
-    assertConversationWriteLease(db, { holderInstanceId, leaseEpoch })
+
   } finally {
     db.close()
   }
   await fs.rm(databasePath, { force: true })
   if (deleteLegacyJson && descriptor.legacyJson) await fs.rm(path.join(path.resolve(dirPath), descriptor.legacyJson), { force: true })
-  await writeLocalProjects(dirPath, removeConversationFromProjects(projects, conversationId))
+  await mutateLocalProjects(dirPath, current => removeConversationFromProjects(current, conversationId))
   return { ok: true, removed: true }
 }
 
-async function acquireWriteLease({ dirPath, conversationId, holderInstanceId, holderApp = 'desktop', force = false } = {}) {
+// Compatibility API only: database conflict protection is intentionally disabled.
+// Same-client duplication is handled by the window/session registry, not SQLite leases.
+async function acquireWriteLease({ dirPath, conversationId } = {}) {
   const descriptor = findConversation(await synchronizeLocalProjectsWithDatabases(dirPath), conversationId)
   if (!descriptor) throw new Error('conversation_not_found')
-  const db = openDatabase(resolveDatabasePath(dirPath, descriptor.dbFile))
-  try {
-    initializeSchema(db)
-    return withTransaction(db, () => {
-      const resource = 'conversation'
-      const conversation = getConversationRow(db)
-      const holder = normalizeText(holderInstanceId).trim()
-      if (!holder) throw new Error('conversation_write_lease_holder_required')
-      const current = db.prepare('SELECT * FROM write_lease WHERE resource = ?').get(resource)
-      const expired = !current || new Date(current.expires_at).getTime() <= Date.now()
-      if (!force && current && !expired && current.holder_instance_id !== holder) {
-        return { ok: false, readonly: true, holderApp: current.holder_app, expiresAt: current.expires_at, leaseEpoch: current.lease_epoch, revision: conversation.revision }
-      }
-      const heartbeatAt = nowIso()
-      const expiresAt = new Date(Date.now() + WRITE_LEASE_TTL_MS).toISOString()
-      if (!force && current && !expired && current.holder_instance_id === holder) {
-        db.prepare("UPDATE write_lease SET holder_app = ?, heartbeat_at = ?, expires_at = ? WHERE resource = 'conversation' AND holder_instance_id = ? AND lease_epoch = ?")
-          .run(holderApp, heartbeatAt, expiresAt, holder, current.lease_epoch)
-        return { ok: true, readonly: false, leaseEpoch: current.lease_epoch, expiresAt, revision: conversation.revision }
-      }
-      const epoch = Number(current?.lease_epoch || 0) + 1
-      db.prepare(`
-        INSERT INTO write_lease(resource, holder_instance_id, holder_app, lease_epoch, heartbeat_at, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(resource) DO UPDATE SET
-          holder_instance_id = excluded.holder_instance_id,
-          holder_app = excluded.holder_app,
-          lease_epoch = excluded.lease_epoch,
-          heartbeat_at = excluded.heartbeat_at,
-          expires_at = excluded.expires_at
-      `).run(resource, holder, holderApp, epoch, heartbeatAt, expiresAt)
-      return { ok: true, readonly: false, leaseEpoch: epoch, expiresAt, revision: conversation.revision }
-    })
-  } finally { db.close() }
+  return { ok: true, readonly: false, leaseEpoch: 1, expiresAt: '9999-12-31T23:59:59.999Z', revision: descriptor.revision }
 }
 
-async function heartbeatWriteLease({ dirPath, conversationId, holderInstanceId, leaseEpoch } = {}) {
-  const descriptor = findConversation(await readLocalProjects(dirPath), conversationId)
-  if (!descriptor) throw new Error('conversation_not_found')
-  const db = openDatabase(resolveDatabasePath(dirPath, descriptor.dbFile))
-  try {
-    const expiresAt = new Date(Date.now() + WRITE_LEASE_TTL_MS).toISOString()
-    const result = db.prepare(`
-      UPDATE write_lease SET heartbeat_at = ?, expires_at = ?
-      WHERE resource = 'conversation' AND holder_instance_id = ? AND lease_epoch = ?
-    `).run(nowIso(), expiresAt, holderInstanceId, leaseEpoch)
-    return { ok: Number(result.changes) === 1, expiresAt }
-  } finally { db.close() }
+async function heartbeatWriteLease() {
+  return { ok: true, expiresAt: '9999-12-31T23:59:59.999Z' }
 }
 
-async function releaseWriteLease({ dirPath, conversationId, holderInstanceId, leaseEpoch } = {}) {
-  const descriptor = findConversation(await readLocalProjects(dirPath), conversationId)
-  if (!descriptor) return { ok: true }
-  const db = openDatabase(resolveDatabasePath(dirPath, descriptor.dbFile))
-  try {
-    db.prepare("DELETE FROM write_lease WHERE resource = 'conversation' AND holder_instance_id = ? AND lease_epoch = ?")
-      .run(holderInstanceId, leaseEpoch)
-    return { ok: true }
-  } finally { db.close() }
+async function releaseWriteLease() {
+  return { ok: true }
 }
 
 async function createConversationSnapshot({ dirPath, conversationId, targetPath = '' } = {}) {
@@ -1903,7 +1864,7 @@ async function readConversationSnapshot({ dirPath, conversationId } = {}) {
   }
 }
 
-async function importConversationSnapshot({ dirPath, descriptor: rawDescriptor = {}, holderInstanceId = '', leaseEpoch = null, content } = {}) {
+async function importConversationSnapshot({ dirPath, descriptor: rawDescriptor = {}, content } = {}) {
   const normalizedDir = path.resolve(normalizeText(dirPath).trim())
   if (!normalizedDir) throw new Error('conversation_local_dir_required')
   const conversationId = normalizeText(rawDescriptor.conversationId).trim()
@@ -1927,7 +1888,7 @@ async function importConversationSnapshot({ dirPath, descriptor: rawDescriptor =
     const activeDb = openDatabase(finalPath)
     try {
       initializeSchema(activeDb)
-      assertConversationWriteLease(activeDb, { holderInstanceId, leaseEpoch })
+
     } finally {
       activeDb.close()
     }
@@ -1975,8 +1936,7 @@ async function importConversationSnapshot({ dirPath, descriptor: rawDescriptor =
       createdAt: normalizeTimestamp(importedMetadata.created_at) || nowIso(),
       updatedAt: normalizeTimestamp(importedMetadata.updated_at) || normalizeTimestamp(importedMetadata.created_at) || nowIso()
     }
-    const projects = registerConversation(await readLocalProjects(normalizedDir), descriptor)
-    await writeLocalProjects(normalizedDir, projects)
+    await mutateLocalProjects(normalizedDir, current => registerConversation(current, descriptor))
     return { ok: true, descriptor, databasePath: finalPath }
   } catch (error) {
     await fs.rm(downloadPath, { force: true }).catch(() => {})
@@ -1993,6 +1953,7 @@ async function getConversationDescriptor({ dirPath, reference } = {}) {
 const CONVERSATION_SCHEMA_VERSION = SCHEMA_VERSION
 
 module.exports = {
+  forkConversation,
   migrateJsonConversation,
   createConversation,
   openConversation,

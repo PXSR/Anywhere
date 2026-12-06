@@ -15,7 +15,8 @@ import TextSearchUI from './utils/TextSearchUI.js';
 import { formatTimestamp, formatToolResult, sanitizeToolArgs, sanitizeToolFunctionName } from './utils/formatters.js';
 import { resolveSafeConversationMutationTarget } from './utils/conversationMessageTarget.js';
 import { createConversationDeleteRecovery } from './utils/conversationDeleteRecovery.js';
-import { prepareViewImagePayload } from './utils/viewImageCompression.js';
+import { prepareViewImageBatch, prepareViewImagePayload, prepareDraftImageAttachment } from './utils/viewImageCompression.js';
+import { attachmentPathPart, isAttachmentPathPart, localAttachmentPath } from './utils/attachmentPathContext.js';
 import { createLinkedUserMessagePair } from './utils/linkedUserMessage.js';
 import { completeConversationClose, createConversationMutationQueue, createConversationPersistenceTracker, mergeConversationMutationRequests as mergeAutoSaveRequests } from './utils/conversationMutationQueue.js';
 import { MAX_AUTOMATIC_NETWORK_RETRIES, createNetworkRetryingStream, runWithNetworkRetries } from './utils/conversationNetworkRetry.js';
@@ -817,14 +818,8 @@ const releaseCurrentConversationLease = async () => {
 const ensureConversationWriteAccess = (message = '') => {
   const storage = currentConversationStorage.value;
   if (!storage?.conversationId) return true;
-  const confirmedExpiry = Date.parse(conversationLease.value?.expiresAt);
-  if (Number.isFinite(confirmedExpiry) && confirmedExpiry <= Date.now()) conversationLeasePending.value = true;
   if (conversationLeasePending.value) {
     if (message) showDismissibleMessage.warning('正在确认会话编辑权，请稍后再试');
-    return false;
-  }
-  if (conversationReadOnly.value || !conversationLease.value?.leaseEpoch) {
-    if (message) showDismissibleMessage.warning('当前会话正在其他客户端编辑，本窗口为只读模式');
     return false;
   }
   return true;
@@ -847,11 +842,7 @@ const acquireCurrentConversationLease = async () => {
       holderInstanceId: conversationInstanceId,
       holderApp: 'utools'
     });
-    conversationReadOnly.value = lease?.readonly === true || lease?.ok === false;
-    if (conversationReadOnly.value) {
-      showDismissibleMessage.warning(`该会话正在由${lease?.holderApp || '另一个客户端'}编辑，当前以只读模式打开`);
-      return;
-    }
+    conversationReadOnly.value = false;
     conversationLease.value = lease;
     const authoritativeRevision = Number(lease.revision);
     currentConversationStorage.value = {
@@ -880,50 +871,7 @@ const acquireCurrentConversationLease = async () => {
       await reloadConversationWindowFromStore({ activeOnly: true, pageSize: Number(storage.pageSize) || 200 });
       showDismissibleMessage.info('已安全修复历史会话的消息索引映射');
     }
-    let heartbeatInFlight = false;
-    conversationLeaseHeartbeatTimer = setInterval(async () => {
-      const currentLease = conversationLease.value;
-      const currentStorage = currentConversationStorage.value;
-      if (!currentLease?.leaseEpoch || !currentStorage?.conversationId) return;
-      if (!(Date.parse(currentLease.expiresAt) > Date.now())) conversationLeasePending.value = true;
-      if (heartbeatInFlight) return;
-      const dirPath = currentStorage.dirPath || currentConfig.value?.webdav?.localChatPath || '';
-      const isCurrent = () => conversationLease.value === currentLease
-        && currentConversationStorage.value?.conversationId === currentStorage.conversationId
-        && (currentConversationStorage.value?.dirPath || currentConfig.value?.webdav?.localChatPath || '') === dirPath;
-      heartbeatInFlight = true;
-      try {
-        const result = await window.api.heartbeatConversationWriteLease({
-          dirPath,
-          conversationId: currentStorage.conversationId,
-          holderInstanceId: conversationInstanceId,
-          leaseEpoch: currentLease.leaseEpoch
-        });
-        if (!isCurrent()) return;
-        if (result?.ok === false) {
-          conversationReadOnly.value = true;
-          conversationLeasePending.value = false;
-          conversationLease.value = null;
-          stopConversationLeaseHeartbeat();
-          showDismissibleMessage.warning('会话编辑权已失效，已切换为只读模式');
-        } else if (result?.ok === true && Number.isFinite(Date.parse(result.expiresAt))) {
-          currentLease.expiresAt = result.expiresAt;
-          conversationLeasePending.value = false;
-        } else {
-          throw new Error('conversation_heartbeat_response_invalid');
-        }
-      } catch {
-        if (!isCurrent()) return;
-        // Transport/SQLite errors are not evidence that another writer owns the lease.
-        // Keep retrying this exact holder/epoch, but never write past its confirmed expiry.
-        if (!(Date.parse(currentLease.expiresAt) > Date.now())) {
-          if (!conversationLeasePending.value) showDismissibleMessage.warning('暂时无法确认会话编辑权，已暂停写入，正在重试；未保存内容仍保留在窗口中');
-          conversationLeasePending.value = true;
-        }
-      } finally {
-        heartbeatInFlight = false;
-      }
-    }, 5000);
+
   } catch (error) {
     const failedLease = conversationLease.value;
     if (failedLease?.leaseEpoch) {
@@ -935,9 +883,9 @@ const acquireCurrentConversationLease = async () => {
       }).catch(() => {});
     }
     window.api.clearRegisteredConversationWriteLease?.();
-    conversationReadOnly.value = true;
+    conversationReadOnly.value = false;
     conversationLease.value = null;
-    showDismissibleMessage.warning(`确认或修复会话编辑状态失败，当前以只读模式打开: ${error?.message || error}`);
+    showDismissibleMessage.warning(`读取或修复会话状态失败: ${error?.message || error}`);
   } finally {
     conversationLeasePending.value = false;
   }
@@ -1306,11 +1254,19 @@ const pendingChoices = ref(new Map());
 const taskList = ref([]);
 const taskPanelVisible = ref(false);
 const pendingAppendBuffer = ref([]);
+// Admission saves reserve the queue, never the active AI turn or composer.
+let scheduledTaskQueueSaving = 0;
 
 
 const normalizePendingInputBuffer = (items) => (Array.isArray(items) ? items : [])
-  .filter((item) => item?.kind === 'input' || item?.kind === 'agent')
+  .filter((item) => ['input', 'agent', 'scheduled-task'].includes(item?.kind))
   .map((item) => {
+    if (item.kind === 'scheduled-task') {
+      if (typeof item.requestId !== 'string' || !item.requestId || typeof item.text !== 'string'
+        || !item.taskConfig?.id || !item.taskConfig?.conversationId) return null;
+      return {kind: 'scheduled-task', requestId: item.requestId, text: item.text,
+        taskConfig: JSON.parse(JSON.stringify(item.taskConfig)), preview: item.preview || item.taskConfig.name || '定时任务'};
+    }
     if (item.kind === 'agent') {
       const text = typeof item.text === 'string' ? item.text : '';
       const filePaths = Array.isArray(item.filePaths) ? item.filePaths.filter((path) => typeof path === 'string' && path.trim()) : [];
@@ -1450,6 +1406,7 @@ const handleBetterWorkTool = async (toolCall, args, uiToolCall) => {
 const isMcpDialogVisible = ref(false);
 const sessionMcpServerIds = ref([]);
 const openaiFormattedTools = ref([]);
+const builtinAgentListToolName = ref('');
 const mcpSearchQuery = ref('');
 const mcpFilter = ref('all');
 const isRefreshingMcp = ref(false);
@@ -2350,6 +2307,7 @@ const onAvatarClick = async (role, event) => {
 };
 
 const handleSubmit = () => {
+  if (pendingDraftAttachments.value > 0) { showDismissibleMessage.info('图片或附件正在处理，请稍后发送'); return; }
   if (!ensureConversationWriteAccess(true)) return;
 
   if (compacting.value || loading.value || isPreparingSend.value) {
@@ -2368,8 +2326,17 @@ const handleCancel = () => {
 };
 const handleClearHistory = () => clearHistory();
 const handleRemoveFile = (index) => fileList.value.splice(index, 1);
+const pendingDraftAttachments = ref(0);
 const handleUpload = async ({ fileList: newFiles }) => {
-  for (const file of newFiles) await file2fileList(file, fileList.value.length + 1);
+  pendingDraftAttachments.value++;
+  try {
+    for (const file of newFiles) {
+      try { await file2fileList(file, fileList.value.length + 1); }
+      catch (error) { showDismissibleMessage.error(`处理文件 ${file.name} 失败: ${error.message}`); }
+    }
+  } finally {
+    pendingDraftAttachments.value--;
+  }
   chatInputRef.value?.focus({ cursor: 'end' });
 };
 const handleOpenMcpDialog = () => toggleMcpDialog();
@@ -2693,7 +2660,7 @@ const saveSystemPrompt = async () => {
 const handleAutoCloseOnBlur = () => closePage(false);
 const syncAutoCloseOnBlurListener = () => {
   window.removeEventListener('blur', handleAutoCloseOnBlur);
-  if (autoCloseOnBlur.value && !loading.value && !compacting.value) {
+  if (autoCloseOnBlur.value && !loading.value && !compacting.value && !currentTaskConfig.value && !pendingAppendBuffer.value.length && !scheduledTaskQueueSaving) {
     window.addEventListener('blur', handleAutoCloseOnBlur);
   }
 };
@@ -2876,6 +2843,7 @@ onMounted(async () => {
   // 暴露给后台MCP调用的 Agent API
 
   window.__AGENT_API__ = {
+    optimizeSubAgentImage: prepareViewImagePayload,
     isBusy: () => isAgentMessageBusy(),
 
     getChatLength: () => chat_show.value.length,
@@ -3242,12 +3210,14 @@ onMounted(async () => {
           }
         }
       } else if (data.type === "img" && data.payload) {
+        const imageAttachment = await prepareDraftImageAttachment({ uid: 1, name: '截图.png', size: 0, type: 'image/png', url: String(data.payload) });
+        if (isClosingWindow.value) return;
         if (currentPromptConfig.isDirectSend_image ?? true) {
-          const imageContent = [{ type: "image_url", image_url: { url: String(data.payload) } }];
+          const imageContent = [{ type: "image_url", image_url: { url: imageAttachment.url } }];
           appendLinkedUserMessage({ historyContent: imageContent, uiContent: imageContent });
           shouldDirectSend = true;
         } else {
-          fileList.value.push({ uid: 1, name: "截图.png", size: 0, type: "image/png", url: String(data.payload) });
+          fileList.value.push(imageAttachment);
         }
       } else if (data.type === "files" && data.payload) {
         try {
@@ -3296,6 +3266,9 @@ onMounted(async () => {
     }
 
     await fetchSkillsList();
+    conversationTaskReady.value = true;
+    nextTick(() => {flushAppendBuffer();});
+    window.api.notifyConversationTaskReady?.();
 
     if (shouldDirectSend) {
       if (isAtBottom.value) scrollToBottom();
@@ -3308,6 +3281,7 @@ onMounted(async () => {
     }, 100);
   };
 
+  window.preload?.onConversationTask?.(handleConversationTask);
   if (window.preload && typeof window.preload.receiveMsg === 'function') {
     window.preload.receiveMsg(async (data) => {
       await initializeWindow(data);
@@ -3340,7 +3314,9 @@ onMounted(async () => {
       if (data.type === "over" && data.payload) {
         appendLinkedUserMessage({ historyContent: data.payload, uiContent: [{ type: "text", text: data.payload }], timestamp: nowTime });
       } else if (data.type === "img" && data.payload) {
-        const imageContent = [{ type: "image_url", image_url: { url: String(data.payload) } }];
+        const imageAttachment = await prepareDraftImageAttachment({ name: '截图.png', size: 0, type: 'image/png', url: String(data.payload) });
+        if (isClosingWindow.value) return;
+        const imageContent = [{ type: "image_url", image_url: { url: imageAttachment.url } }];
         appendLinkedUserMessage({ historyContent: imageContent, uiContent: imageContent, timestamp: nowTime });
       } else if (data.type === "files" && data.payload) {
         try {
@@ -4066,10 +4042,6 @@ const autoSaveSession = async (force = false, { skipProjectAssignment = false, v
     lastAutoSaveError = null;
     return true;
   } catch (error) {
-    if (/conversation_(revision_conflict|write_lease_lost)/.test(String(error?.message || ''))) {
-      conversationReadOnly.value = true;
-      showDismissibleMessage.warning('会话已在其他客户端更新，当前窗口已切换为只读模式');
-    }
     lastAutoSaveError = error;
     console.error('Auto-save failed:', error);
     return false;
@@ -4144,10 +4116,6 @@ const autoSaveSessionRequestConfig = async (force = false, { version = sessionMu
     lastAutoSaveError = null;
     return true;
   } catch (error) {
-    if (/conversation_(revision_conflict|write_lease_lost)/.test(String(error?.message || ''))) {
-      conversationReadOnly.value = true;
-      showDismissibleMessage.warning('会话已在其他客户端更新，当前窗口已切换为只读模式');
-    }
     lastAutoSaveError = error;
     console.error('Request-config state save failed:', error);
     return false;
@@ -4305,6 +4273,117 @@ const saveWindowSize = async () => {
   }
 }
 
+const forkInProgress = ref(false);
+const handleForkMessage = async (index, remoteCommand = null) => {
+  if (forkInProgress.value || isClosingWindow.value || loading.value || compacting.value || isPreparingSend.value || isMcpLoading.value) throw new Error('remote_conversation_busy');
+  if (!ensureConversationWriteAccess(true)) throw new Error('conversation_initializing');
+  const target = chat_show.value[index];
+  if (!target || !['user', 'assistant'].includes(target.role)) throw new Error('remote_message_not_found');
+  forkInProgress.value = true;
+  try {
+    clearScheduledAutoSave();
+    const saved = await executeAutoSaveRequest({reason: 'fork-source', force: true, stateOnly: false, version: ++sessionMutationVersion});
+    await autoSaveMutationQueue.whenIdle();
+    if (!saved || isClosingWindow.value) throw new Error('remote_conversation_save_failed');
+    const storage = currentConversationStorage.value;
+    const dirPath = storage?.dirPath || currentConfig.value?.webdav?.localChatPath || '';
+    if (!storage?.conversationId || !dirPath || !target.uiStorageId) throw new Error('请先开启本地会话存储');
+    const forked = await window.api.forkConversation({dirPath, conversationId: storage.conversationId, uiMessageId: target.uiStorageId});
+    const conversation = {...forked, dirPath, storageMode: 'local'};
+    await window.api.openConversationWindow(conversation);
+    return {forkedConversationId: forked.descriptor.conversationId, title: forked.descriptor.title};
+  } finally {forkInProgress.value = false;}
+};
+const onForkMessage = (index) => {void handleForkMessage(index).catch(error => showDismissibleMessage.error(`Fork失败: ${error?.message || error}`));};
+
+const conversationTaskReady = ref(false);
+const acceptedConversationTaskRequests = new Set();
+// Called under the append-buffer lock; each task owns a separate model turn.
+const startQueuedConversationTask = async (item) => {
+  if (item.taskConfig.conversationId !== currentConversationStorage.value?.conversationId) return false;
+  currentTaskConfig.value = {...item.taskConfig};
+  appendLinkedUserMessage({historyContent: item.text, uiContent: [{type: 'text', text: item.text}], timestamp: new Date().toISOString(),
+    historyExtras: {scheduledTaskRequestId: item.requestId}, uiExtras: {scheduledTaskRequestId: item.requestId}});
+  let started = false;
+  const admit = async () => {
+    const release = await acquireScheduledQueueMutation();
+    try {
+    const index = pendingAppendBuffer.value.indexOf(item);
+    if (index < 0) return false;
+    pendingAppendBuffer.value.splice(index, 1);
+    const saved = await executeAutoSaveRequest({reason: 'scheduled-task-started', force: true, stateOnly: false, version: ++sessionMutationVersion}).catch(() => false);
+    if (saved !== true || isClosingWindow.value || currentConversationStorage.value?.conversationId !== item.taskConfig.conversationId) {
+      pendingAppendBuffer.value.splice(index, 0, item);
+      showDismissibleMessage.error('定时任务启动前保存失败，消息已保留在缓冲队列。');
+      return false;
+    }
+    started = true;
+    return true;
+    } finally {release();}
+  };
+  try {
+    await askAI(true, admit);
+  } finally {
+    if (!started) {
+      // No model was admitted. Roll back only this staged user message, never other history/drafts.
+      fullHistory.value = fullHistory.value.filter(message => message.scheduledTaskRequestId !== item.requestId);
+      chat_show.value = chat_show.value.filter(message => message.scheduledTaskRequestId !== item.requestId);
+      currentTaskConfig.value = null;
+      scheduleAutoSave({reason: 'scheduled-task-start-rollback', immediate: true, force: true});
+    }
+  }
+  return started;
+};
+const handleConversationTask = async (input = {}) => {
+  const receipt = {requestId: input.requestId, conversationId: input.conversationId};
+  const reply = (ok, reason = '') => window.api.reportConversationTask({...receipt, ok, reason});
+  if (!input.requestId || !(input.expiresAt > Date.now())) {await reply(false, 'task_expired'); return;}
+  let item = null;
+  scheduledTaskQueueSaving++;
+  const release = await acquireScheduledQueueMutation();
+  syncAutoCloseOnBlurListener();
+  try {
+    while (!conversationTaskReady.value && Date.now() < input.expiresAt && !isClosingWindow.value) await new Promise(resolve => setTimeout(resolve, 30));
+    if (Date.now() >= input.expiresAt || isClosingWindow.value || currentConversationStorage.value?.conversationId !== input.conversationId
+      || !ensureConversationWriteAccess(false)) {await reply(false, 'task_target_unavailable'); return;}
+    if (!input.taskConfig?.id) {await reply(false, 'task_config_invalid'); return;}
+    if (acceptedConversationTaskRequests.has(input.requestId)) {await reply(true, 'task_queued'); return;}
+    item = pendingAppendBuffer.value.find(entry => entry.kind === 'scheduled-task' && entry.requestId === input.requestId);
+    if (!item) {
+      const text = `## Scheduled Task
+
+**system_time**:${new Date().toLocaleString('sv-SE')}
+
+${input.payload || ''}
+
+Scheduled task triggered! Execute autonomously and provide correct feedback.`;
+      item = {kind: 'scheduled-task', requestId: input.requestId, text,
+        taskConfig: JSON.parse(JSON.stringify({...input.taskConfig, conversationId: input.conversationId})),
+        preview: `定时任务：${input.taskConfig.name || input.taskConfig.id}`};
+      pendingAppendBuffer.value.push(item);
+    }
+    // Queue admission is durable, not a promise that model execution has completed.
+    const saved = await executeAutoSaveRequest({reason: 'scheduled-task-enqueued', force: true, stateOnly: true, version: ++sessionMutationVersion});
+    if (saved !== true || isClosingWindow.value || currentConversationStorage.value?.conversationId !== input.conversationId) throw new Error('task_queue_save_failed');
+    acceptedConversationTaskRequests.add(input.requestId);
+    // Keep only live-window dedup receipts; persisted queue entries carry their own IDs.
+    if (acceptedConversationTaskRequests.size > 2000) acceptedConversationTaskRequests.delete(acceptedConversationTaskRequests.values().next().value);
+    await reply(true, 'task_queued');
+  } catch (error) {
+    if (!acceptedConversationTaskRequests.has(input.requestId) && item) {
+      const index = pendingAppendBuffer.value.indexOf(item);
+      if (index >= 0) pendingAppendBuffer.value.splice(index, 1);
+      scheduleAutoSave({reason: 'scheduled-task-admission-failed', immediate: true, force: true, stateOnly: true});
+    }
+    await reply(false, error?.message || 'task_conversation_failed');
+  } finally {
+    release();
+    scheduledTaskQueueSaving--;
+    syncAutoCloseOnBlurListener();
+    if (!scheduledTaskQueueSaving) nextTick(() => {flushAppendBuffer();});
+  }
+};
+
 const getSessionDataAsObject = (options = {}) => {
   const createStorageId = createConversationStorageId;
   const usedStorageIds = new Set();
@@ -4366,6 +4445,7 @@ const normalizeWindowProjects = (data) => {
     ? data.conversations : {};
   return {
     version: Number(data?.version) || 2,
+    ...(typeof data?._localRevision === 'string' ? { _localRevision: data._localRevision } : {}),
     conversations,
     projects: projects
       .filter((p) => p && typeof p === 'object')
@@ -4447,7 +4527,7 @@ const reassignLocalProject = async ({ projectId, projectName, addFilename, remov
       p.id === projectId ? { ...p, files: [...p.files, addFilename] } : p
     );
   }
-  await window.api.writeLocalProjects(localPath, { version: data.version || 1, projects });
+  await window.api.writeLocalProjects(localPath, { ...data, version: data.version || 1, projects });
 };
 
 // 云端项目归属：读取云端 projects.yaml → 单文件归属合并 → 写回（webdav 在渲染层）。
@@ -6074,9 +6154,23 @@ const checkAndLoadSessionFromFile = async (file) => {
   return false;
 };
 
-const file2fileList = async (file, idx) => {
+const fileOperationsEnabled = () => (
+  sessionMcpServerIds.value.includes('builtin_filesystem') &&
+  currentConfig.value?.mcpServers?.builtin_filesystem?.type === 'builtin' &&
+  currentConfig.value.mcpServers.builtin_filesystem.isActive === true
+);
+
+const appendPathOnlyDraft = (name, path, size, uid) => {
+  if (!fileOperationsEnabled() || !localAttachmentPath(path)) return false;
+  fileList.value.push({ uid, name, path, size, type: 'application/octet-stream', pathOnly: true });
+  return true;
+};
+
+const file2fileList = async (file, idx, sourcePath = '') => {
+  const path = localAttachmentPath(sourcePath || (window.api.getDroppedFilePath?.(file) || file?.path));
   const isSessionFile = await checkAndLoadSessionFromFile(file);
   if (isSessionFile) { chatInputRef.value?.focus({ cursor: 'end' }); return; }
+  if (!window.api.isFileTypeSupported(file.name) && appendPathOnlyDraft(file.name, path, file.size, idx)) return;
 
   return new Promise((resolve, reject) => {
     if (!window.api.isFileTypeSupported(file.name)) {
@@ -6087,15 +6181,19 @@ const file2fileList = async (file, idx) => {
     }
 
     const reader = new FileReader();
-    reader.onload = (e) => {
-      fileList.value.push({
-        uid: idx,
-        name: file.name,
-        size: file.size,
-        type: file.type,
-        url: e.target.result
-      });
-      resolve();
+    reader.onload = async (e) => {
+      try {
+        const draftFiles = fileList.value;
+        const attachment = await prepareDraftImageAttachment({
+          uid: idx, name: file.name, size: file.size, type: file.type, url: e.target.result, path
+        });
+        if (isClosingWindow.value || fileList.value !== draftFiles) { resolve(); return; }
+        fileList.value.push(attachment);
+        if (attachment.animationFlattened) showDismissibleMessage.info('图片已压缩为静态预览，动画不包含在发送内容中');
+        resolve();
+      } catch (error) {
+        reject(error);
+      }
     };
     reader.onerror = () => {
       const errorMsg = `读取文件 ${file.name} 失败`;
@@ -6109,8 +6207,11 @@ const file2fileList = async (file, idx) => {
 const processFilePath = async (filePath) => {
   if (!filePath || typeof filePath !== 'string') { showDismissibleMessage.error('无效的文件路径'); return; }
   try {
+    const fileName = filePath.split(/[/\\]/).pop() || filePath;
+    if (!window.api.isFileTypeSupported(fileName) &&
+        appendPathOnlyDraft(fileName, filePath, 0, fileList.value.length + 1)) return;
     const fileObject = await window.api.handleFilePath(filePath);
-    if (fileObject) await file2fileList(fileObject, fileList.value.length + 1);
+    if (fileObject) await file2fileList(fileObject, fileList.value.length + 1, filePath);
     else showDismissibleMessage.error('无法读取或访问该文件，请检查路径和权限');
   } catch (error) { console.error('调用 handleFilePath 时发生意外错误:', error); showDismissibleMessage.error('处理文件路径时发生未知错误'); }
 };
@@ -6150,17 +6251,34 @@ const buildAgentToolContentList = async ({ text, filePaths, source = 'agent_tool
   };
 };
 
-const AGENT_MESSAGE_QUEUED = 'The other agent is currently responding. Your message has been queued and will be viewed after it finishes its current response.';
-const AGENT_MESSAGE_SENT = 'Message sent successfully. The other agent is now responding to your message.';
+const AGENT_MESSAGE_QUEUED = 'Message accepted into the target conversation buffer. It will be included at the next safe model request boundary, or start a turn when idle. Do not resend it. Remote control remains unchanged.';
 
-const isAgentMessageBusy = () => loading.value || isPreparingSend.value || compacting.value || isMcpLoading.value || Boolean(activeAssistantTurnMeta) || isFlushingAppendBuffer;
+const isAgentMessageBusy = () => loading.value || isPreparingSend.value || compacting.value || isMcpLoading.value || Boolean(activeAssistantTurnMeta) || isFlushingAppendBuffer || scheduledTaskQueueSaving > 0 || pendingAppendBuffer.value.length > 0 || Boolean(currentTaskConfig.value);
 
-const queueAgentToolMessage = (message, prepend = false) => {
+const queueAgentToolMessage = async (message) => {
   const item = { kind: 'agent', ...message, preview: message.text || `[${message.filePaths.length} files]` };
-  if (prepend) pendingAppendBuffer.value.unshift(item);
-  else pendingAppendBuffer.value.push(item);
-  scheduleAutoSave({ reason: 'agent-message-buffered', immediate: true });
-  return AGENT_MESSAGE_QUEUED;
+  const conversationId = currentConversationStorage.value?.conversationId;
+  scheduledTaskQueueSaving++;
+  pendingAppendBuffer.value.push(item);
+  syncAutoCloseOnBlurListener();
+  try {
+    if (conversationId) {
+      const saved = await executeAutoSaveRequest({ reason: 'agent-message-buffered', force: true, stateOnly: true, version: ++sessionMutationVersion });
+      if (saved !== true || isClosingWindow.value || currentConversationStorage.value?.conversationId !== conversationId) throw new Error('agent_message_queue_save_failed');
+    } else {
+      scheduleAutoSave({ reason: 'agent-message-buffered', immediate: true });
+    }
+    return AGENT_MESSAGE_QUEUED;
+  } catch (error) {
+    const index = pendingAppendBuffer.value.indexOf(item);
+    if (index >= 0) pendingAppendBuffer.value.splice(index, 1);
+    scheduleAutoSave({ reason: 'agent-message-admission-failed', immediate: true, force: Boolean(conversationId), stateOnly: true });
+    throw error;
+  } finally {
+    scheduledTaskQueueSaving--;
+    syncAutoCloseOnBlurListener();
+    nextTick(() => { flushAppendBuffer(); });
+  }
 };
 
 const appendAgentToolContent = (contentList) => {
@@ -6186,56 +6304,55 @@ const sendAgentToolMessage = async ({ text, filePaths, source = 'agent_tool' } =
     source
   };
   if (!message.text && !message.filePaths.length) throw new Error('No text or valid attachments were provided.');
-  if (isAgentMessageBusy() || pendingAppendBuffer.value.length) {
-    const result = queueAgentToolMessage(message);
-    nextTick(() => { flushAppendBuffer(); });
-    return result;
-  }
-
-  // Reserve preparation before awaiting attachments; never use or clear the user's draft.
-  isPreparingSend.value = true;
-  try {
-    const { contentList } = await buildAgentToolContentList(message);
-    if (isClosingWindow.value || !ensureConversationWriteAccess(false)) {
-      throw new Error('The target conversation is closing, read-only, or its write lease is unavailable.');
-    }
-    if (loading.value || compacting.value || isMcpLoading.value || activeAssistantTurnMeta) {
-      // This message reserved the idle slot before later arrivals were queued.
-      return queueAgentToolMessage(message, true);
-    }
-    appendAgentToolContent(contentList);
-  } finally {
-    isPreparingSend.value = false;
-  }
-  askAI(true).catch((err) => console.error('Background generation error:', err));
-  return AGENT_MESSAGE_SENT;
+  // Agent collaboration is an admitted input, not a local keyboard/control action.
+  return await queueAgentToolMessage(message);
 };
 
 const sendFile = async () => {
-  let contentList = [];
-  if (fileList.value.length === 0) return contentList;
-
+  const historyParts = [];
+  const uiParts = [];
+  const includePaths = fileOperationsEnabled();
+  if (!includePaths && fileList.value.some(file => file.pathOnly)) {
+    showDismissibleMessage.warning('请先开启 File Operations，或移除仅路径附件后再发送。');
+    return null;
+  }
   for (const currentFile of fileList.value) {
+    const pathPart = includePaths ? attachmentPathPart(currentFile, true) : null;
+    if (currentFile.pathOnly) {
+      if (!pathPart) {
+        showDismissibleMessage.warning('附件路径无效，请重新添加文件。');
+        return null;
+      }
+      historyParts.push(pathPart);
+      uiParts.push(attachmentPathPart(currentFile, false));
+      continue;
+    }
     try {
       const processedContent = await window.api.parseFileObject({
         name: currentFile.name,
         url: currentFile.url
       });
-
       if (processedContent) {
-        contentList.push(processedContent);
+        historyParts.push(processedContent);
+        if (pathPart) historyParts.push(pathPart);
+        uiParts.push(processedContent);
       }
     } catch (error) {
-      if (error.message.includes('不支持的文件类型')) {
-        showDismissibleMessage.warning(error.message);
+      if (pathPart && error?.message?.includes('不支持的文件类型')) {
+        historyParts.push(pathPart);
+        uiParts.push(attachmentPathPart(currentFile, false));
       } else {
         showDismissibleMessage.error(`处理文件 ${currentFile.name} 失败: ${error.message}`);
       }
     }
   }
-
+  // A path-only draft must not be consumed if File Operations was disabled during preparation.
+  if (includePaths && !fileOperationsEnabled()) {
+    showDismissibleMessage.warning('File Operations 状态已变化，请重新发送。');
+    return null;
+  }
   fileList.value = [];
-  return contentList;
+  return { historyParts, uiParts };
 };
 
 
@@ -6312,11 +6429,13 @@ async function applyMcpTools(show_none = true, reason = 'unknown') {
   try {
     const {
       openaiFormattedTools: newFormattedTools,
+      builtinAgentListToolName: agentListToolName = '',
       successfulServerIds,
       failedServerIds
     } = await window.api.initializeMcpClient(activeServerConfigs);
 
     openaiFormattedTools.value = newFormattedTools;
+    builtinAgentListToolName.value = typeof agentListToolName === 'string' ? agentListToolName : '';
     sessionMcpServerIds.value = successfulServerIds;
     lastAppliedMcpConfigFingerprint.value = buildSelectedMcpConfigFingerprint(successfulServerIds, currentConfig.value?.mcpServers || {});
 
@@ -6340,6 +6459,7 @@ async function applyMcpTools(show_none = true, reason = 'unknown') {
     console.error("Failed to initialize MCP tools:", error);
     showDismissibleMessage.error(`加载MCP工具失败: ${error.message}`);
     openaiFormattedTools.value = [];
+    builtinAgentListToolName.value = '';
     sessionMcpServerIds.value = [];
     lastAppliedMcpConfigFingerprint.value = buildSelectedMcpConfigFingerprint([], currentConfig.value?.mcpServers || {});
   } finally {
@@ -6417,6 +6537,30 @@ const getSystemTime = () => {
 
   return `${year}-${month}-${day} (${weekDay})`;
 }
+
+// Refresh discovery metadata per request without rebuilding clients or writing history.
+const getRequestMcpTools = async () => {
+  if (sessionMcpServerIds.value.includes('builtin_memory') && window.api?.refreshMemoryTools) {
+    const updates = await window.api.refreshMemoryTools();
+    const descriptions = new Map(updates.map(item => [item.name, item.description]));
+    openaiFormattedTools.value = openaiFormattedTools.value.map(tool => descriptions.has(tool?.function?.name)
+      ? { ...tool, function: { ...tool.function, description: descriptions.get(tool.function.name) } }
+      : tool);
+  }
+  const tools = [...openaiFormattedTools.value];
+  if (!sessionMcpServerIds.value.includes('builtin_superagent') || !builtinAgentListToolName.value) return tools;
+  const storage = currentConversationStorage.value;
+  const conversationId = typeof storage?.conversationId === 'string' ? storage.conversationId.trim() : '';
+  if (storage?.format !== 'sqlite' || storage.storageMode !== 'local'
+    || typeof storage.dirPath !== 'string' || !storage.dirPath.trim()
+    || !/^[a-zA-Z0-9_-]{1,128}$/.test(conversationId)) return tools;
+  // Request-only copy: never put a window's identity into the shared tool cache or history.
+  const note = `\n\n[CURRENT CONVERSATION]\nconversation_id: ${JSON.stringify(conversationId)}`;
+  return tools.map(tool => tool?.function?.name === builtinAgentListToolName.value
+    ? { ...tool, function: { ...tool.function, description: `${tool.function.description || ''}${note}` } }
+    : tool);
+};
+
 
 const generateMcpSystemPrompt = () => {
   return `
@@ -6648,23 +6792,74 @@ const removeBufferedMessage = (index) => {
 
 // 把当前输入框内容（prompt + fileList）构造为一条 user 消息追加进历史（不发起请求），返回是否追加成功
 const appendCurrentInputToHistory = async () => {
-  const file_content = await sendFile();
   const promptText = prompt.value.trim();
-  if (!((file_content && file_content.length > 0) || promptText)) return false;
-  const userContentList = [];
-  if (promptText) userContentList.push({ type: "text", text: promptText });
-  if (file_content && file_content.length > 0) userContentList.push(...file_content);
-  if (userContentList.length === 0) return false;
   const userTimestamp = new Date().toLocaleString('sv-SE');
-  const contentForHistory = userContentList.length === 1 && userContentList[0].type === 'text'
-    ? userContentList[0].text
-    : userContentList;
-  appendLinkedUserMessage({ historyContent: contentForHistory, uiContent: userContentList, timestamp: userTimestamp });
+  const attachments = await sendFile();
+  if (!attachments) return false;
+  const promptParts = promptText ? [{ type: 'text', text: promptText }] : [];
+  const historyParts = [...promptParts, ...attachments.historyParts];
+  if (!historyParts.length) return false;
+  const contentForHistory = historyParts.length === 1 && promptText ? promptText : historyParts;
+  appendLinkedUserMessage({
+    historyContent: contentForHistory,
+    uiContent: [...promptParts.map(part => ({ ...part })), ...attachments.uiParts],
+    timestamp: userTimestamp
+  });
   // Clear the consumed draft before taking the immediate snapshot, otherwise the same text is
   // persisted both as a user message and as promptDraft and reappears after reopening the session.
   prompt.value = "";
   scheduleAutoSave({ reason: 'user-message', immediate: true });
   return true;
+};
+
+// Consume a durable scheduled input without replacing this turn's task/configuration.
+let scheduledQueueMutationTail = Promise.resolve();
+const acquireScheduledQueueMutation = async () => {
+  const previous = scheduledQueueMutationTail;
+  let release;
+  scheduledQueueMutationTail = new Promise(resolve => {release = resolve;});
+  await previous.catch(() => {});
+  return release;
+};
+const consumeScheduledInputAtRequestBoundary = async (item, turnMeta, canContinue) => {
+  if (!turnMeta || item.taskConfig?.conversationId !== currentConversationStorage.value?.conversationId) return false;
+  const release = await acquireScheduledQueueMutation();
+  try {
+  const index = pendingAppendBuffer.value.indexOf(item);
+  if (index < 0 || !canContinue()) return false;
+  const requestId = item.requestId;
+  appendLinkedUserMessage({historyContent: item.text, uiContent: [{type: 'text', text: item.text}], timestamp: new Date().toISOString(),
+    historyExtras: {scheduledTaskRequestId: requestId}, uiExtras: {scheduledTaskRequestId: requestId}});
+  pendingAppendBuffer.value.splice(index, 1);
+  let saved = false;
+  try {
+    saved = await executeAutoSaveRequest({reason: 'scheduled-task-request-boundary', force: true, stateOnly: false, version: ++sessionMutationVersion}) === true;
+    if (!saved || !canContinue()) throw new Error('scheduled_task_boundary_save_failed');
+    (turnMeta.bufferedScheduledTasks ||= []).push({requestId, taskConfig: {...item.taskConfig}});
+    return true;
+  } catch {
+    fullHistory.value = fullHistory.value.filter(message => message.scheduledTaskRequestId !== requestId);
+    chat_show.value = chat_show.value.filter(message => message.scheduledTaskRequestId !== requestId);
+    if (!pendingAppendBuffer.value.includes(item)) pendingAppendBuffer.value.splice(Math.min(index, pendingAppendBuffer.value.length), 0, item);
+    scheduleAutoSave({reason: 'scheduled-task-boundary-rollback', immediate: true, force: true});
+    if (!saved) showDismissibleMessage.error('定时指令保存失败，已保留在缓冲区。');
+    return false;
+  }
+  } finally {release();}
+};
+
+const settleBufferedScheduledTasks = async (turnMeta) => {
+  const items = turnMeta.bufferedScheduledTasks || [];
+  if (!items.length || turnMeta.bufferedScheduledTasksSettled) return;
+  turnMeta.bufferedScheduledTasksSettled = true;
+  let saved = false;
+  try {saved = await executeAutoSaveRequest({reason: 'buffered-scheduled-tasks-finalized', force: true, version: ++sessionMutationVersion}) === true;} catch { /* report error below */ }
+  const status = saved && !turnMeta.controller?.signal?.aborted && !turnMeta.cancelledByUser && !turnMeta.failed ? 'success' : 'error';
+  for (const item of items) {
+    await window.api.addTaskHistory(item.taskConfig.id, {time: Date.now(), status, requestId: item.requestId,
+      file: saved ? (defaultConversationName.value || '已保存会话') : '报错', conversationId: currentConversationStorage.value?.conversationId || ''}).catch(error => console.error('[tasks] buffered task history failed:', error));
+  }
+  // Buffered tasks share an existing turn: their autoClose must never close the user's work.
 };
 
 const drainBufferIntoHistory = async ({ toolBoundaryTurn = null } = {}) => {
@@ -6674,17 +6869,26 @@ const drainBufferIntoHistory = async ({ toolBoundaryTurn = null } = {}) => {
       ? activeAssistantTurnMeta === toolBoundaryTurn && !toolBoundaryTurn.controller?.signal?.aborted
       : !loading.value && !activeAssistantTurnMeta);
   if (!canDrain() || pendingAppendBuffer.value.length === 0) return false;
-  const items = pendingAppendBuffer.value.splice(0, pendingAppendBuffer.value.length);
+  // Admission must finish before consumption; never race a state-only queue snapshot.
+  while (scheduledTaskQueueSaving && canDrain()) await new Promise(resolve => setTimeout(resolve, 15));
+  if (!canDrain()) return false;
+  const taskIndex = toolBoundaryTurn ? -1 : pendingAppendBuffer.value.findIndex(item => item.kind === 'scheduled-task');
+  const items = pendingAppendBuffer.value.slice(0, taskIndex < 0 ? pendingAppendBuffer.value.length : taskIndex);
   // 还原用户在缓冲期间可能输入但尚未发送的内容
   const savedPrompt = prompt.value;
   const savedFiles = Array.isArray(fileList.value) ? fileList.value.slice() : [];
   let appendedAny = false;
-  let consumed = 0;
   let draftSwapped = false;
+  let stagedItem = null, stagedIndex = -1;
   try {
     for (const item of items) {
       if (!canDrain()) break;
-      if (item.kind === 'agent') {
+      if (!pendingAppendBuffer.value.includes(item)) continue;
+      if (item.kind !== 'scheduled-task') {stagedItem = item; stagedIndex = pendingAppendBuffer.value.indexOf(item); pendingAppendBuffer.value.splice(stagedIndex, 1);}
+      if (item.kind === 'scheduled-task') {
+        if (!await consumeScheduledInputAtRequestBoundary(item, toolBoundaryTurn, canDrain)) break;
+        appendedAny = true;
+      } else if (item.kind === 'agent') {
         isPreparingSend.value = true;
         try {
           const { contentList } = await buildAgentToolContentList(item);
@@ -6701,18 +6905,21 @@ const drainBufferIntoHistory = async ({ toolBoundaryTurn = null } = {}) => {
         isPreparingSend.value = true;
         try {
           const added = await appendCurrentInputToHistory();
+          if (!added && item.files?.some(file => file.pathOnly)) break;
           if (added) appendedAny = true;
         } finally {
           isPreparingSend.value = false;
         }
       }
-      consumed++;
+      const index = pendingAppendBuffer.value.indexOf(item);
+      if (index >= 0) pendingAppendBuffer.value.splice(index, 1);
+      stagedItem = null;
     }
   } catch (error) {
     showDismissibleMessage.error(`Buffered message was not sent: ${error?.message || 'Message preparation failed.'}`);
   } finally {
-    // Keep failed/unconsumed messages ahead of arrivals received during attachment parsing.
-    pendingAppendBuffer.value.unshift(...items.slice(consumed));
+    if (stagedItem && !pendingAppendBuffer.value.includes(stagedItem)) pendingAppendBuffer.value.splice(Math.max(0, stagedIndex), 0, stagedItem);
+    // Failed/unconsumed entries keep their FIFO position.
     if (draftSwapped) {
       prompt.value = savedPrompt;
       fileList.value = savedFiles;
@@ -6727,10 +6934,18 @@ const flushAppendBuffer = async () => {
   // A buffered turn may begin only after the previous turn has fully released ownership.
   // isMcpLoading is deliberately declared before this function.
   if (isClosingWindow.value || !ensureConversationWriteAccess(false)) return;
-  if (isFlushingAppendBuffer || loading.value || isPreparingSend.value || compacting.value || isMcpLoading.value || activeAssistantTurnMeta) return;
+  if (!pendingAppendBuffer.value.length) return;
+  if (isFlushingAppendBuffer || loading.value || isPreparingSend.value || compacting.value || isMcpLoading.value || activeAssistantTurnMeta || scheduledTaskQueueSaving || currentTaskConfig.value) return;
   isFlushingAppendBuffer = true;
   let startedTurn = false;
+  let attemptedTask = null;
   try {
+    if (pendingAppendBuffer.value[0]?.kind === 'scheduled-task') {
+      if (!conversationTaskReady.value) return;
+      attemptedTask = pendingAppendBuffer.value[0];
+      startedTurn = await startQueuedConversationTask(attemptedTask);
+      return;
+    }
     const appendedAny = await drainBufferIntoHistory();
     if (appendedAny) {
       startedTurn = true;
@@ -6739,11 +6954,11 @@ const flushAppendBuffer = async () => {
   } finally {
     isFlushingAppendBuffer = false;
     // The turn finalizer cannot drain while this lock is held. Resume later arrivals now.
-    if (startedTurn && pendingAppendBuffer.value.length) nextTick(() => { flushAppendBuffer(); });
+    if ((startedTurn || attemptedTask && !pendingAppendBuffer.value.includes(attemptedTask)) && pendingAppendBuffer.value.length) nextTick(() => { flushAppendBuffer(); });
   }
 };
 
-watch([isMcpLoading, compacting, isPreparingSend], (now, prev) => {
+watch([conversationLeasePending, loading, currentTaskConfig, isMcpLoading, compacting, isPreparingSend], (now, prev) => {
   if (!isFlushingAppendBuffer && prev.some((busy, index) => busy && !now[index])) {
     nextTick(() => { flushAppendBuffer(); });
   }
@@ -7345,6 +7560,15 @@ const matchesEditFallbackAnchors = (fullIndex, previousAnchors, nextAnchors) => 
 };
 
 const resolveEditableFullHistoryIndex = (showIndex) => {
+  // An attachment path deliberately exists only in canonical content, so a
+  // display-signature comparison cannot link these two projections.
+  const linkedUser = chat_show.value[showIndex];
+  if (linkedUser?.role === 'user' && linkedUser.storageId) {
+    const linkedRows = fullHistory.value.filter(message => message?.storageId === linkedUser.storageId);
+    if (linkedRows.some(message => Array.isArray(message.content) && message.content.some(isAttachmentPathPart))) {
+      return linkedRows.length === 1 && linkedRows[0].role === 'user' ? fullHistory.value.indexOf(linkedRows[0]) : -1;
+    }
+  }
   const visibleShowIndexes = getVisibleChatShowIndexes();
   const logicalIndex = visibleShowIndexes.indexOf(showIndex);
   const fastIndex = logicalIndex >= 0 ? getVisibleFullHistoryIndexes()[logicalIndex] : -1;
@@ -7767,7 +7991,7 @@ const estimateCurrentDynamicToolPrompt = async () => {
   if (openaiFormattedTools.value.length > 0 || sessionSkillIds.value.length > 0) {
     overheadMessages.push({ role: 'system', content: generateMcpSystemPrompt() });
   }
-  let activeTools = [...openaiFormattedTools.value];
+  let activeTools = await getRequestMcpTools();
   if (sessionSkillIds.value.length > 0 && currentConfig.value.skillPath) {
     try {
       const skillTool = await window.api.getSkillToolDefinition(currentConfig.value.skillPath, sessionSkillIds.value);
@@ -8019,11 +8243,6 @@ const handleRestoreCompact = async (payload = null) => {
       showDismissibleMessage.success('已还原最外层压缩');
       return;
     } catch (error) {
-      if (/conversation_(revision_conflict|write_lease_lost)/.test(String(error?.message || ''))) {
-        conversationReadOnly.value = true;
-        showDismissibleMessage.warning('会话编辑权已失效，当前窗口已切换为只读模式');
-        return;
-      }
       showDismissibleMessage.error(`恢复压缩失败: ${error?.message || error}`);
       return;
     }
@@ -8304,7 +8523,7 @@ const maybeAutoCompactAfterTurn = async () => {
 
 // view_image results become regular, visible user media messages. This makes image context
 // durable across reask, save/restore, exports, and model-protocol switches.
-const getViewImagePayload = prepareViewImagePayload;
+const getViewImagePayload = prepareViewImageBatch;
 
 const getViewPdfPayload = (result) => {
   if (result?.__anywhereToolResult !== 'pdf') return null;
@@ -8337,8 +8556,8 @@ const createViewImageMessage = (toolCallId, payload) => ({
   sourceToolCallId: toolCallId,
   timestamp: new Date().toLocaleString('sv-SE'),
   content: [
-    { type: 'text', text: 'The image returned by the view_image tool is attached below. Use it as visual context to continue the task.' },
-    { type: 'image_url', image_url: { url: payload.dataUrl, detail: payload.detail } }
+    { type: 'text', text: 'The images returned by view_image are attached in input order. Use them as visual context.' },
+    ...payload.images.map(image => ({ type: 'image_url', image_url: { url: image.dataUrl, detail: image.detail } }))
   ]
 });
 
@@ -8368,7 +8587,7 @@ const truncateToolResultForHistory = (text = '') => {
 };
 
 
-const askAI = async (forceSend = false) => {
+const askAI = async (forceSend = false, onStarted = null) => {
   if (isClosingWindow.value || !ensureConversationWriteAccess(true)) return;
   if (loading.value || isPreparingSend.value || compacting.value) return;
   if (isMcpLoading.value) {
@@ -8391,6 +8610,7 @@ const askAI = async (forceSend = false) => {
   // User-message preflight reads the SQLite request window once. If no compaction runs,
   // that same DTO is reused by the first model iteration below.
   let firstRequestMessages = null;
+  isPreparingSend.value = true;
   try {
     firstRequestMessages = await buildRequestHistoryForCurrentConversation();
     const compacted = await maybeAutoCompactBeforeNextRequest({ reason: 'before-askAI', requestMessages: firstRequestMessages });
@@ -8398,11 +8618,15 @@ const askAI = async (forceSend = false) => {
   } catch (error) {
     firstRequestMessages = null;
     console.warn('[compact] before-askAI compact failed:', error);
-  }
+  } finally { isPreparingSend.value = false; }
   if (isClosingWindow.value) return;
 
   // --- 2. 初始化 AI 回合 ---
   loading.value = true;
+  if (onStarted && await Promise.resolve(onStarted()).catch(() => false) === false) {
+    loading.value = false;
+    return;
+  }
   syncAutoCloseOnBlurListener();
   const turnId = activeAssistantTurnId.value + 1;
   activeAssistantTurnId.value = turnId;
@@ -8417,6 +8641,7 @@ const askAI = async (forceSend = false) => {
     assistantMessageId: null,
     cancellationRecorded: false,
     cancelledByUser: false,
+    taskConfig: currentTaskConfig.value,
     settlementPromise: turnSettlementPromise,
     resolveSettlement: resolveTurnSettlement
   };
@@ -8429,6 +8654,7 @@ const askAI = async (forceSend = false) => {
     }
   };
 
+  try {
   const shouldTriggerAutoNaming = !defaultConversationName.value && chat_show.value.filter(isUserAuthoredMessage).length === 1;
   if (shouldTriggerAutoNaming) {
     triggerAutoNamingForFirstUserMessage({ force: false, requestSignal }).catch((error) => {
@@ -8468,6 +8694,8 @@ const askAI = async (forceSend = false) => {
         await requestApplyMcpTools(false, 'before-next-model-iteration');
         throwIfTurnAborted();
       }
+      if (await drainBufferIntoHistory({toolBoundaryTurn: turnMeta})) firstRequestMessages = null;
+      throwIfTurnAborted();
       const iterationReasoningEffort = tempReasoningEffort.value;
       const iterationVoice = selectedVoice.value;
       const iterationSkillIds = [...sessionSkillIds.value];
@@ -8567,7 +8795,7 @@ const askAI = async (forceSend = false) => {
       if (iterationReasoningEffort && iterationReasoningEffort !== 'default') requestParams.reasoning_effort = iterationReasoningEffort;
 
       // --- 构建工具列表 (MCP + Skill) ---
-      let activeTools = [...openaiFormattedTools.value];
+      let activeTools = await getRequestMcpTools();
 
       if (iterationSkillIds.length > 0 && currentConfig.value.skillPath) {
         try {
@@ -8594,6 +8822,7 @@ const askAI = async (forceSend = false) => {
         useStream = false;
       }
 
+      if (pendingAppendBuffer.value.length && await drainBufferIntoHistory({toolBoundaryTurn: turnMeta})) {firstRequestMessages = null; continue;}
       throwIfTurnAborted();
       const assistantMessageId = messageIdCounter.value++;
       const assistantStorageId = createConversationStorageId();
@@ -8613,10 +8842,17 @@ const askAI = async (forceSend = false) => {
       let responseMessage;
 
 
+      chat_show.value[currentAssistantChatShowIndex].status = 'requesting';
       if (useStream) {
         // --- 流式处理 ---
         const stream = createNetworkRetryingStream(
-          () => window.api.createChatCompletion(requestParams),
+          async () => {
+            const bubble = chat_show.value[currentAssistantChatShowIndex];
+            if (bubble && !isTurnAborted()) bubble.status = 'requesting';
+            const response = await window.api.createChatCompletion(requestParams);
+            if (bubble && !isTurnAborted()) bubble.status = 'waiting-output';
+            return response;
+          },
           {
             maxRetries: MAX_AUTOMATIC_NETWORK_RETRIES,
             signal: requestSignal,
@@ -8675,7 +8911,7 @@ const askAI = async (forceSend = false) => {
 
 
         for await (const part of stream) {
-          if (chat_show.value[currentAssistantChatShowIndex]?.status === 'retrying' && hasMeaningfulAssistantStreamOutput(part)) {
+          if (['retrying', 'requesting', 'waiting-output'].includes(chat_show.value[currentAssistantChatShowIndex]?.status) && hasMeaningfulAssistantStreamOutput(part)) {
             chat_show.value[currentAssistantChatShowIndex].status = '';
             delete chat_show.value[currentAssistantChatShowIndex].retryMessage;
           }
@@ -9090,7 +9326,9 @@ const askAI = async (forceSend = false) => {
                 throwIfTurnAborted();
                 const pdfPayload = getViewPdfPayload(result);
                 if (imagePayload) {
-                  toolMediaMessagesByToolCallId.set(toolCall.id, createViewImageMessage(toolCall.id, imagePayload));
+                  if (imagePayload.images.length) {
+                    toolMediaMessagesByToolCallId.set(toolCall.id, createViewImageMessage(toolCall.id, imagePayload));
+                  }
                   toolContent = imagePayload.displayText;
                 } else if (pdfPayload) {
                   toolMediaMessagesByToolCallId.set(toolCall.id, createViewPdfMessage(toolCall.id, pdfPayload));
@@ -9222,6 +9460,7 @@ const askAI = async (forceSend = false) => {
       }
     }
   } catch (error) {
+    turnMeta.failed = true;
     // A queued frame must never overwrite the cancellation/error terminal state.
     cancelPendingStreamingDisplay?.();
     cancelPendingStreamingDisplay = null;
@@ -9294,16 +9533,17 @@ const askAI = async (forceSend = false) => {
       await nextTick();
       focusChatInputIfSafe({ cursor: 'end' });
 
-      if (currentTaskConfig.value) {
+      const finishingTask = turnMeta.taskConfig;
+      if (finishingTask) {
         let savedFileName = '未保存';
         let savedConversationId = '';
         try {
-          if (currentTaskConfig.value.autoSave && currentConfig.value.webdav?.localChatPath) {
+          if ((finishingTask.autoSave || finishingTask.conversationId) && currentConfig.value.webdav?.localChatPath) {
             const timeStr = new Date().toLocaleString('zh-CN', { hour12: false }).replace(/[\/ :]/g, '-').replace(/,/g, '');
-            defaultConversationName.value = `定时任务-${currentTaskConfig.value.name}-${timeStr}`;
+            if (!finishingTask.conversationId) defaultConversationName.value = `定时任务-${finishingTask.name}-${timeStr}`;
             const dirPath = currentConfig.value.webdav.localChatPath;
             const localProjects = normalizeWindowProjects(await window.api.readLocalProjects(dirPath));
-            const taskProjectId = typeof currentTaskConfig.value.autoSaveProjectId === 'string' ? currentTaskConfig.value.autoSaveProjectId : '';
+            const taskProjectId = typeof finishingTask.autoSaveProjectId === 'string' ? finishingTask.autoSaveProjectId : '';
             const projectName = localProjects.projects.find((p) => p.id === taskProjectId)?.name || '';
             if (!currentConversationStorage.value?.conversationId) {
               const created = await window.api.createConversation({
@@ -9323,12 +9563,12 @@ const askAI = async (forceSend = false) => {
                 storageMode: 'local'
               };
             } else {
-              await executeAutoSaveRequest({ reason: 'scheduled-task-finalized', force: true, version: ++sessionMutationVersion });
+              if (!await executeAutoSaveRequest({ reason: 'scheduled-task-finalized', force: true, version: ++sessionMutationVersion })) throw new Error('task_save_failed');
             }
             savedFileName = defaultConversationName.value;
             savedConversationId = currentConversationStorage.value?.conversationId || '';
           }
-          await window.api.addTaskHistory(currentTaskConfig.value.id, {
+          await window.api.addTaskHistory(finishingTask.id, {
             time: Date.now(),
             status: 'success',
             file: savedFileName,
@@ -9336,18 +9576,19 @@ const askAI = async (forceSend = false) => {
           });
 
           // 自动关闭窗口
-          if (currentTaskConfig.value.autoClose) {
+          if (finishingTask.autoClose && !turnMeta.bufferedScheduledTasks?.length && !pendingAppendBuffer.value.length && !scheduledTaskQueueSaving) {
             window.api.windowControl('close-window');
           }
         } catch (taskErr) {
           console.error("Task Finalize Error:", taskErr);
-          await window.api.addTaskHistory(currentTaskConfig.value.id, {
+          await window.api.addTaskHistory(finishingTask.id, {
             time: Date.now(),
             status: 'error',
             file: '报错'
-          });
+          }).catch(() => {});
+        } finally {
+          if (currentTaskConfig.value === finishingTask) currentTaskConfig.value = null;
         }
-        currentTaskConfig.value = null; // 清空标记，避免后续手动问答也触发
       } else {
         scheduleAutoSave({ reason: 'assistant-turn-finalized', immediate: true }); // 普通对话的自动保存
         if (stillOwnsTurn) {
@@ -9355,16 +9596,24 @@ const askAI = async (forceSend = false) => {
           await maybeAutoCompactAfterTurn();
         }
       }
-      if (activeAssistantTurnMeta === turnMeta) {
-        activeAssistantTurnMeta = null;
-        loading.value = false;
-        syncAutoCloseOnBlurListener();
-        await flushAppendBuffer();
-      }
-    } finally {
-      turnMeta.resolveSettlement?.();
+    } catch (error) {
+      console.error('[conversation] assistant finalization failed:', error);
     }
   }
+  } finally {
+    try {await settleBufferedScheduledTasks(turnMeta);} catch (error) {console.error('[tasks] buffered settlement failed:', error);}
+    // This guard also handles failures before the inner network/tool try block is entered.
+    if (currentTaskConfig.value === turnMeta.taskConfig) currentTaskConfig.value = null;
+    if (signalController.value === requestAbortController) signalController.value = null;
+    if (activeAssistantTurnMeta === turnMeta) {
+      activeAssistantTurnMeta = null;
+      loading.value = false;
+      syncAutoCloseOnBlurListener();
+    }
+    turnMeta.resolveSettlement?.();
+    nextTick(() => { flushAppendBuffer(); });
+  }
+
 };
 
 const cancelAskAI = () => {
@@ -9886,7 +10135,7 @@ const scrollToMessageByIndex = (index) => {
             :user-avatar="UserAvart" :user-nickname="userNickname" :ai-avatar="AIAvart" :is-collapsed="isCollapsed(index)"
             :is-dark-mode="currentConfig.isDarkMode" @delete-message="handleDeleteMessage" @copy-text="handleCopyText"
             @re-ask="handleReAsk" @toggle-collapse="handleToggleCollapse" @show-system-prompt="handleShowSystemPrompt"
-            @avatar-click="onAvatarClick" @edit-message-requested="handleEditStart" @edit-finished="handleEditEnd"
+            @avatar-click="onAvatarClick" @fork-message="onForkMessage" @edit-message-requested="handleEditStart" @edit-finished="handleEditEnd"
             @edit-message="handleEditMessage" @cancel-tool-call="handleCancelToolCall" @submit-choice="handleChoiceSubmit" @restore-compact="handleRestoreCompact" />
         </el-main>
 
@@ -9963,6 +10212,8 @@ const scrollToMessageByIndex = (index) => {
             :compact-config="compactConfig"
             :prompt-token-breakdown="promptTokenBreakdown"
             :can-restore-compact="canRestoreCompact"
+          :conversation-storage="currentConversationStorage" :conversation-title="defaultConversationName || currentConversationStorage?.title || ''"
+          :local-conversation-directory="currentConfig.webdav?.localChatPath || ''"
  ref="chatInputRef" v-model:prompt="prompt" v-model:fileList="fileList"
           v-model:selectedVoice="selectedVoice" v-model:tempReasoningEffort="tempReasoningEffort" :loading="loading || compacting" :write-locked="conversationReadOnly || conversationLeasePending || isClosingWindow"
           :ctrlEnterToSend="currentConfig.CtrlEnterToSend" :layout="inputLayout" :voiceList="currentConfig.voiceList"
